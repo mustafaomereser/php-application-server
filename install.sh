@@ -1,209 +1,161 @@
 #!/bin/bash
+# Installs the server as a systemd service behind nginx, with a certificate from Let's Encrypt.
+# Safe to run again: it keeps an existing certificate and rewrites the service and nginx files.
+set -eu
 
-echo "🚀 Starting full automatic setup..."
+ask() { # ask "question" "default"
+    local answer
+    read -r -p "$1${2:+ (default: $2)}: " answer
+    echo "${answer:-$2}"
+}
 
-read -p "Enter app name (default: myphpapp): " APP_NAME
-APP_NAME=${APP_NAME:-myphpapp}
+# Prints the nginx site. Without a certificate only the port 80 part: nginx does not start
+# with certificate files that do not exist, and certbot needs a running nginx to create them.
+nginx_config() { # nginx_config APP_NAME "DOMAINS" SOCKET ACME_DIR [CERT_DIR]
+    local app=$1 domains=$2 socket=$3 acme=$4 cert=${5:-}
 
-read -p "Enter backend port (default: 8080): " PORT
-PORT=${PORT:-8080}
-
-read -p "Enter number of workers (default: 4): " WORKERS
-WORKERS=${WORKERS:-4}
-
-read -p "Enter max requests per worker (default: 1000): " MAX_REQUESTS
-MAX_REQUESTS=${MAX_REQUESTS:-1000}
-
-read -p "Enter your domain (e.g., example.com): " DOMAIN
-if [ -z "$DOMAIN" ]; then
-    echo "❌ Domain is required!"
-    exit 1
-fi
-
-APP_DIR="/var/www/$APP_NAME"
-SERVICE_NAME="$APP_NAME"
-
-# PHP
-PHP_BIN=$(which php)
-if [ -z "$PHP_BIN" ]; then
-    echo "⚠️ PHP not found. Installing..."
-    sudo apt update
-    sudo apt install php-cli -y
-    PHP_BIN=$(which php)
-fi
-echo "✅ PHP found at $PHP_BIN"
-
-PHP_VERSION=$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')
-
-# PHP OPcache extension
-echo "⚡ Installing PHP OPcache extension..."
-sudo apt install php$PHP_VERSION-opcache -y
-echo "✅ OPcache extension installed"
-
-# systemd
-SYSTEMCTL_BIN=$(which systemctl)
-if [ -z "$SYSTEMCTL_BIN" ]; then
-    echo "❌ systemd/systemctl not found."
-    DAEMON_SUPPORT=false
-else
-    DAEMON_SUPPORT=true
-    echo "✅ systemd found"
-fi
-
-# Nginx
-NGINX_BIN=$(which nginx)
-if [ -z "$NGINX_BIN" ]; then
-    echo "⚠️ Nginx not found. Installing..."
-    sudo apt install nginx -y
-fi
-echo "✅ Nginx installed"
-
-# Certbot
-CERTBOT_BIN=$(which certbot)
-if [ -z "$CERTBOT_BIN" ]; then
-    echo "⚠️ Certbot not found. Installing..."
-    sudo apt install certbot python3-certbot-nginx -y
-fi
-echo "✅ Certbot installed"
-
-# OPcache aktif et
-echo "⚡ Enabling OPcache for CLI..."
-PHP_INI="/etc/php/$PHP_VERSION/cli/php.ini"
-if [ -f "$PHP_INI" ]; then
-    sudo sed -i 's/;opcache.enable=.*/opcache.enable=1/' $PHP_INI
-    sudo sed -i 's/;opcache.enable_cli=.*/opcache.enable_cli=1/' $PHP_INI
-    sudo sed -i 's/;opcache.memory_consumption=.*/opcache.memory_consumption=128/' $PHP_INI
-    sudo sed -i 's/;opcache.interned_strings_buffer=.*/opcache.interned_strings_buffer=8/' $PHP_INI
-    sudo sed -i 's/;opcache.max_accelerated_files=.*/opcache.max_accelerated_files=10000/' $PHP_INI
-    sudo sed -i 's/;opcache.revalidate_freq=.*/opcache.revalidate_freq=0/' $PHP_INI
-    sudo sed -i 's/;opcache.validate_timestamps=.*/opcache.validate_timestamps=0/' $PHP_INI
-
-    # Eğer satır yoksa ekle
-    grep -q "opcache.enable_cli" $PHP_INI || echo "
-[opcache]
-opcache.enable=1
-opcache.enable_cli=1
-opcache.memory_consumption=128
-opcache.interned_strings_buffer=8
-opcache.max_accelerated_files=10000
-opcache.revalidate_freq=0
-opcache.validate_timestamps=0" | sudo tee -a $PHP_INI > /dev/null
-
-    echo "✅ OPcache enabled"
-else
-    echo "⚠️ php.ini not found at $PHP_INI, skipping OPcache"
-fi
-
-# App dizini
-echo "📁 Creating app directory: $APP_DIR"
-sudo mkdir -p $APP_DIR
-sudo cp -rf . $APP_DIR
-sudo chown -R www-data:www-data $APP_DIR
-
-# ACME challenge dizini
-echo "🔑 Creating ACME challenge directory"
-sudo mkdir -p $APP_DIR/.well-known/acme-challenge
-sudo chown -R www-data:www-data $APP_DIR/.well-known
-
-# SSL session ticket key
-echo "🔐 Generating SSL session ticket key..."
-sudo openssl rand 80 | sudo tee /etc/nginx/ssl_ticket.key > /dev/null
-sudo chmod 600 /etc/nginx/ssl_ticket.key
-sudo chown root:root /etc/nginx/ssl_ticket.key
-
-# systemd service
-if [ "$DAEMON_SUPPORT" = true ]; then
-    echo "⚙️ Creating systemd service..."
-    SERVICE_FILE="/etc/systemd/system/$SERVICE_NAME.service"
-
-    sudo bash -c "cat > $SERVICE_FILE" <<EOL
-[Unit]
-Description=Mini PHP App Server ($APP_NAME)
-After=network.target
-
-[Service]
-ExecStart=$PHP_BIN $APP_DIR/server.php $PORT $WORKERS $MAX_REQUESTS
-WorkingDirectory=$APP_DIR
-Restart=always
-User=www-data
-Group=www-data
-
-[Install]
-WantedBy=multi-user.target
-EOL
-
-    sudo systemctl daemon-reload
-    sudo systemctl enable $SERVICE_NAME
-    sudo systemctl restart $SERVICE_NAME
-    echo "✅ Service started. Check: sudo systemctl status $SERVICE_NAME"
-else
-    echo "⚠️ Daemon setup skipped. Run manually: php $APP_DIR/server.php $PORT $WORKERS $MAX_REQUESTS"
-fi
-
-# Nginx config
-NGINX_CONF="/etc/nginx/sites-available/$APP_NAME"
-
-sudo bash -c "cat > $NGINX_CONF" <<EOL
-upstream ${APP_NAME}_backend {
-    server 127.0.0.1:$PORT;
-    keepalive 32;
-    keepalive_requests 1000;
-    keepalive_timeout 65s;
+    cat <<EOL
+upstream ${app}_backend {
+    # No keepalive here: a worker serves one connection at a time, and a new
+    # connection always goes to a free one. On a unix socket it costs next to nothing.
+    server unix:$socket;
 }
 
 server {
     listen 80;
-    server_name $DOMAIN www.$DOMAIN;
+    server_name $domains;
 
     location /.well-known/acme-challenge/ {
-        root $APP_DIR;
-        allow all;
+        root $acme;
     }
 
     location / {
         return 301 https://\$host\$request_uri;
     }
 }
+EOL
+    [ -n "$cert" ] || return 0
+    cat <<EOL
 
 server {
     listen 443 ssl;
-    server_name $DOMAIN www.$DOMAIN;
+    server_name $domains;
 
-    ssl_certificate /etc/letsencrypt/live/$DOMAIN/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/$DOMAIN/privkey.pem;
-    include /etc/letsencrypt/options-ssl-nginx.conf;
-    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
-    ssl_session_ticket_key /etc/nginx/ssl_ticket.key;
+    ssl_certificate $cert/fullchain.pem;
+    ssl_certificate_key $cert/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:${app}_ssl:10m;
+    ssl_session_timeout 1d;
+
+    # Same as --max-body of the server.
+    client_max_body_size 16m;
 
     location / {
-        proxy_pass http://${APP_NAME}_backend;
+        proxy_pass http://${app}_backend;
         proxy_http_version 1.1;
-        proxy_set_header Connection "";
+        proxy_set_header Connection close;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
-        proxy_buffering off;
-        proxy_request_buffering off;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        # proxy_buffering and proxy_request_buffering stay on: nginx waits for slow clients, not a worker.
     }
 }
 EOL
+}
 
-# options-ssl-nginx.conf içinde session tickets'ı aç
-sudo sed -i 's/ssl_session_tickets off/ssl_session_tickets on/' /etc/letsencrypt/options-ssl-nginx.conf 2>/dev/null || true
+service_unit() { # service_unit APP_NAME APP_DIR PHP_BIN WORKERS MAX_REQUESTS
+    cat <<EOL
+[Unit]
+Description=PHP application server ($1)
+After=network.target
 
-sudo ln -sf $NGINX_CONF /etc/nginx/sites-enabled/
-sudo nginx -t && sudo systemctl restart nginx
-echo "✅ Nginx configured for $DOMAIN"
+[Service]
+# validate_timestamps=0: files are not checked again, "systemctl reload $1" brings in new code.
+ExecStart=$3 -d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.validate_timestamps=0 $2/server.php --listen=unix:/run/$1/app.sock --app=$2/App.php --workers=$4 --max-requests=$5
+ExecReload=/bin/kill -HUP \$MAINPID
+WorkingDirectory=$2
+RuntimeDirectory=$1
+User=www-data
+Group=www-data
+Restart=always
+# The signal goes to the main process only, it stops the workers after their running request.
+KillMode=mixed
+TimeoutStopSec=40
 
-# SSL
-echo "🔒 Obtaining SSL certificate..."
-sudo certbot --nginx -d $DOMAIN -d www.$DOMAIN --non-interactive --agree-tos -m admin@$DOMAIN
+[Install]
+WantedBy=multi-user.target
+EOL
+}
 
-sudo systemctl reload nginx
+install_site() { # install_site [CERT_DIR]
+    nginx_config "$APP_NAME" "$DOMAINS" "/run/$APP_NAME/app.sock" "$ACME_DIR" "${1:-}" | sudo tee "/etc/nginx/sites-available/$APP_NAME" > /dev/null
+    sudo ln -sf "/etc/nginx/sites-available/$APP_NAME" /etc/nginx/sites-enabled/
+    sudo nginx -t
+    sudo systemctl reload-or-restart nginx
+}
 
-echo ""
-echo "🔥 Done! Your app is running at https://$DOMAIN"
-echo ""
-echo "Useful commands:"
-echo "  sudo systemctl status $SERVICE_NAME"
-echo "  sudo systemctl restart $SERVICE_NAME"
-echo "  sudo journalctl -u $SERVICE_NAME -f"
+APP_NAME=$(ask "App name" myphpapp)
+WORKERS=$(ask "Number of workers" 4)
+MAX_REQUESTS=$(ask "Max requests per worker" 1000)
+DOMAIN=$(ask "Domain (e.g. example.com)" "")
+[ -n "$DOMAIN" ] || { echo "A domain is required."; exit 1; }
+WWW=$(ask "Serve www.$DOMAIN as well? Its DNS record must exist (y/n)" y)
+EMAIL=$(ask "E-mail for Let's Encrypt (empty: none)" "")
+
+DOMAINS=$DOMAIN
+[ "$WWW" = y ] && DOMAINS="$DOMAIN www.$DOMAIN"
+APP_DIR="/var/www/$APP_NAME"
+ACME_DIR="/var/www/$APP_NAME-acme"
+CERT_DIR="/etc/letsencrypt/live/$DOMAIN"
+
+echo "== Packages"
+PACKAGES=()
+command -v php > /dev/null || PACKAGES+=(php-cli)
+command -v nginx > /dev/null || PACKAGES+=(nginx)
+command -v certbot > /dev/null || PACKAGES+=(certbot)
+if [ ${#PACKAGES[@]} -gt 0 ]; then
+    sudo apt-get update
+    sudo apt-get install -y "${PACKAGES[@]}"
+fi
+PHP_BIN=$(command -v php)
+# A package of its own up to PHP 8.4, part of PHP after that.
+if ! php -m | grep -q 'Zend OPcache'; then
+    sudo apt-get install -y "php$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')-opcache"
+fi
+for extension in pcntl posix sockets; do
+    php -m | grep -qx "$extension" || { echo "PHP needs the extension $extension."; exit 1; }
+done
+
+echo "== Application in $APP_DIR"
+sudo mkdir -p "$APP_DIR" "$ACME_DIR"
+if [ "$(pwd -P)" != "$(cd "$APP_DIR" && pwd -P)" ]; then
+    tar --exclude=./.git --exclude='*.pem' -cf - . | sudo tar --no-same-owner -xf - -C "$APP_DIR"
+fi
+sudo chown -R www-data:www-data "$APP_DIR"
+
+echo "== Service"
+if command -v systemctl > /dev/null; then
+    service_unit "$APP_NAME" "$APP_DIR" "$PHP_BIN" "$WORKERS" "$MAX_REQUESTS" | sudo tee "/etc/systemd/system/$APP_NAME.service" > /dev/null
+    sudo systemctl daemon-reload
+    sudo systemctl enable "$APP_NAME"
+    sudo systemctl restart "$APP_NAME"
+else
+    echo "systemd not found. Start the server yourself, listening on unix:/run/$APP_NAME/app.sock"
+fi
+
+echo "== nginx and certificate"
+if ! sudo test -f "$CERT_DIR/fullchain.pem"; then
+    install_site
+    CERTBOT=(--agree-tos --register-unsafely-without-email)
+    [ -n "$EMAIL" ] && CERTBOT=(--agree-tos -m "$EMAIL")
+    for name in $DOMAINS; do CERTBOT+=(-d "$name"); done
+    # --cert-name fixes the directory; the hook also runs on every later renewal.
+    sudo certbot certonly --webroot -w "$ACME_DIR" --cert-name "$DOMAIN" --non-interactive "${CERTBOT[@]}" --deploy-hook "systemctl reload nginx"
+fi
+install_site "$CERT_DIR"
+
+echo
+echo "Running at https://$DOMAIN"
+echo "  deploy new code:  copy it to $APP_DIR, then  sudo systemctl reload $APP_NAME"
+echo "  logs:             sudo journalctl -u $APP_NAME -f"
