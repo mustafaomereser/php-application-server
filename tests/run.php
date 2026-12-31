@@ -33,6 +33,7 @@ final class Server
     public int $pid;
     public string $dir;
     private $process;
+    private array $started = [];
     private static array $all = [];
 
     public static function stopAll(): void
@@ -63,6 +64,7 @@ final class Server
             usleep(50_000);
         }
         usleep(100_000);
+        $this->started = $this->processes();
     }
 
     private function address(array $extra): string
@@ -109,7 +111,8 @@ final class Server
 
     public function stop(): void
     {
-        foreach ($this->processes() as $pid) @posix_kill($pid, SIGKILL);
+        // The ones from the start too: a server that lost its parent process is not below it any more.
+        foreach ([...$this->processes(), ...$this->started] as $pid) @posix_kill($pid, SIGKILL);
         proc_close($this->process);
         foreach (glob("$this->dir/*") as $file) unlink($file);
         rmdir($this->dir);
