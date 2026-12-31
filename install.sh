@@ -73,7 +73,9 @@ After=network.target
 [Service]
 # validate_timestamps=0: files are not checked again, "systemctl reload $1" brings in new code.
 # jit: remove it if a page behaves differently than under PHP-FPM.
-ExecStart=$3 -d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.validate_timestamps=0 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M $2/server.php --listen=unix:/run/$1/app.sock --app=$2/App.php --workers=$4 --max-workers=$6 --max-requests=$5
+# How many connections may wait for a worker: the kernel's 4096 are gone when thousands of visitors come at once. The + is for root.
+ExecStartPre=-+/bin/sh -c 'read n < /proc/sys/net/core/somaxconn; [ "\$\$n" -ge 16384 ] || echo 16384 > /proc/sys/net/core/somaxconn'
+ExecStart=$3 -d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.validate_timestamps=0 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M $2/server.php --listen=unix:/run/$1/app.sock --app=$2/App.php --workers=$4 --max-workers=$6 --max-requests=$5 --request-timeout=300
 ExecReload=/bin/kill -HUP \$MAINPID
 WorkingDirectory=$2
 RuntimeDirectory=$1
@@ -89,9 +91,24 @@ WantedBy=multi-user.target
 EOL
 }
 
+# nginx refuses visitors above worker_connections, 768 in the packages; each needs two. Only raised, and put back if nginx does not like it.
+nginx_room() {
+    local conf=/etc/nginx/nginx.conf now
+    now=$(sed -nE 's/^[[:space:]]*worker_connections[[:space:]]+([0-9]+);.*/\1/p' "$conf" | head -n 1)
+    [ -n "$now" ] && [ "$now" -lt 32768 ] || return 0
+    sudo cp -p "$conf" "$conf.before-$APP_NAME"
+    sudo sed -i -E 's/^([[:space:]]*worker_connections[[:space:]]+)[0-9]+;/\132768;/' "$conf"
+    grep -qE '^[[:space:]]*worker_rlimit_nofile' "$conf" || sudo sed -i '1i worker_rlimit_nofile 65536;' "$conf"
+    if ! sudo nginx -t 2> /dev/null; then
+        sudo mv "$conf.before-$APP_NAME" "$conf"
+        echo "worker_connections in $conf could not be raised, going on."
+    fi
+}
+
 install_site() { # install_site [CERT_DIR]
     nginx_config "$APP_NAME" "$DOMAINS" "/run/$APP_NAME/app.sock" "$ACME_DIR" "${1:-}" | sudo tee "/etc/nginx/sites-available/$APP_NAME" > /dev/null
     sudo ln -sf "/etc/nginx/sites-available/$APP_NAME" /etc/nginx/sites-enabled/
+    nginx_room
     sudo nginx -t
     sudo systemctl reload-or-restart nginx
 }
@@ -139,11 +156,6 @@ fi
 sudo chown -R www-data:www-data "$APP_DIR"
 
 echo "== Service"
-# How many connections may wait for a worker. The kernel's 4096 are gone when thousands of visitors come at once.
-if [ "$(cat /proc/sys/net/core/somaxconn 2> /dev/null || echo 16384)" -lt 16384 ]; then
-    echo "net.core.somaxconn = 16384" | sudo tee /etc/sysctl.d/60-php-application-server.conf > /dev/null
-    sudo sysctl -qw net.core.somaxconn=16384 || echo "net.core.somaxconn could not be changed here, going on."
-fi
 if command -v systemctl > /dev/null; then
     service_unit "$APP_NAME" "$APP_DIR" "$PHP_BIN" "$WORKERS" "$MAX_REQUESTS" "$MAX_WORKERS" | sudo tee "/etc/systemd/system/$APP_NAME.service" > /dev/null
     sudo systemctl daemon-reload

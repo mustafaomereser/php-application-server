@@ -26,6 +26,14 @@ class App
             case '/burn':
                 for ($end = microtime(true) + $req->query['ms'] / 1000; microtime(true) < $end;) md5('x');
                 return $this->answer('burned', $keepAlive);
+            case '/eat':
+                // Rings of objects: gone for the application, kept by PHP. Fewer than its garbage collector waits for.
+                for ($i = 0; $i < $req->query['mb'] * 10; $i++) {
+                    $ring       = new stdClass;
+                    $ring->self = $ring;
+                    $ring->data = str_repeat('x', 100_000);
+                }
+                return $this->answer('eaten', $keepAlive);
             case '/info':
                 return $this->answer(json_encode(['pid' => getmypid(), 'bornIn' => $this->bornIn, 'version' => $this->version, 'memory' => memory_get_usage(), 'limit' => ini_get('memory_limit'), 'dir' => getcwd()]), $keepAlive);
             case '/echo':
@@ -64,5 +72,10 @@ class App
 
     public function reset(): void
     {
+    }
+
+    public function maxWorkers(): ?int
+    {
+        return is_file('limit') ? (int) file_get_contents('limit') : null;
     }
 }

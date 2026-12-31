@@ -17,7 +17,9 @@ A small application server in plain PHP. Your application is constructed once pe
 - Keep-alive, pipelined requests, `HEAD`, `Expect: 100-continue`
 - Limits for headers and body, `400` for malformed requests
 - Workers are replaced after `maxRequests`, and when they die
-- Graceful stop, and reload to new code without refusing a request
+- Graceful stop, and reload to new code, options and server version without refusing a request
+- A worker with nothing to do gives the memory of its requests back to the system
+- A page that hangs is ended and named in the log, with `request-timeout`
 - After each request the superglobals, session, response code, `header()` list and uploaded temporary files are cleaned up, and `App::reset()` is called for the rest
 
 ### Requirements
@@ -108,6 +110,7 @@ php server.php --help
 | `--read-timeout` | 30 | Seconds for the headers to arrive, and for a pause in the body, then `408` |
 | `--write-timeout` | 30 | Seconds a client may stop reading the response |
 | `--keep-alive` | 5 | Seconds an idle connection is kept. 0: close after each response |
+| `--request-timeout` | 0 | Seconds a request may take. Then its worker is killed and replaced, the client gets no answer (nginx: `502`), and the log names the page. 0: no limit |
 | `--stop-timeout` | 30 | Seconds a running request gets to finish on stop and reload, then it is killed |
 | `--trusted-proxies` | 127.0.0.0/8,::1,unix | Addresses, networks or `unix` whose proxy headers are believed |
 
@@ -117,14 +120,20 @@ php server.php --help
 
 **How many workers:** measured on 4 cores with 64 connections. A page that only computes gains little above 1 to 2 workers per core (72,000 requests/s with 4 workers, 79,600 with 6, no more after that). A page with a MySQL query, the database running on other cores, went from 16,300 requests/s with 4 workers to 35,000 with 16, and not higher with 32. Pages that wait for other services need more, about as many as are waiting at the same time. Every worker holds its own copy of the application and its own database connection.
 
-**Slow pages, `max-workers`:** when connections wait although most workers only wait themselves, half as many again are started, within about a tenth of a second and until `max-workers` is reached. When the workers compute, the CPU is the limit and none are added. After 10 seconds without waiting connections they leave again, a few per second. Measured with a page that waits 100 ms and 1,000 clients: 624 requests/s with 64 workers, 4,990 with `max-workers` 512, for 680 MB instead of 108. Writing to MySQL on one core went from 1,435 to 2,500 requests/s with 4 workers and `max-workers` 32. Your database has to allow that many connections (`max_connections`, 151 in MySQL by default); keep `max-workers` below it, and remember that a reload has two sets for a moment.
+**Slow pages, `max-workers`:** when connections wait although most workers only wait themselves, half as many again are started, within about a tenth of a second and until `max-workers` is reached. When the workers compute, the CPU is the limit and none are added. After 10 seconds without waiting connections they leave again, a few per second. Measured with a page that waits 100 ms and 1,000 clients: 624 requests/s with 64 workers, 4,990 with `max-workers` 512, for 680 MB instead of 108. Writing to MySQL on one core went from 1,435 to 2,500 requests/s with 4 workers and `max-workers` 32. 
 
-**Thousands of connections at once:** they wait in a queue of the kernel, which allows 4096 on most systems. Above that nginx answers `502`. `install.sh` raises it; by hand:
-```bash
-echo "net.core.somaxconn = 16384" | sudo tee /etc/sysctl.d/60-php-application-server.conf
-sudo sysctl --system && sudo systemctl restart myapp
+It stops by itself where there is no room:
+- **Memory:** no worker is added when less than 15 % of the memory would stay free, of the machine or of the systemd or Docker limit, whichever is tighter. Below 5 % the added ones leave.
+- **Database:** every worker holds a connection, and MySQL allows 151 by default. Give your `App` a method that says how many workers fit; it is asked after each request until it answers something other than `null`:
+```php
+public function maxWorkers(): ?int
+{
+    return $this->pdo ? (int) ($this->pdo->query('SELECT @@max_connections')->fetchColumn() * 0.8) : null;
+}
 ```
-nginx needs room as well: `worker_connections 32768;` in `events` and `worker_rlimit_nofile 65536;`. With 10,000 clients of a page with a MySQL query, 211,000 failed answers in 5 seconds became none.
+Without it, keep `max-workers` below `max_connections` yourself.
+
+**Thousands of connections at once:** they wait in a queue of the kernel, which allows 4096 on most systems. Above that nginx answers `502`. The `ExecStartPre` line of the systemd unit below raises it at every start. nginx needs room as well: `worker_connections 32768;` in `events` and `worker_rlimit_nofile 65536;`. `install.sh` does both, and the server says at the start when the kernel allows less. Without systemd: `sysctl -w net.core.somaxconn=16384` before the start, in Docker `--sysctl net.core.somaxconn=16384`. With 10,000 clients of a page with a MySQL query, 211,000 failed answers in 5 seconds became none.
 
 ### Signals and logs
 | Signal to the first process | Effect |
@@ -132,10 +141,10 @@ nginx needs room as well: `worker_connections 32768;` in `events` and `worker_rl
 | `SIGTERM`, `SIGINT` | Stop: running requests finish, then the server ends |
 | `SIGHUP`, `SIGUSR2` | Reload: new workers start, and when all of them are ready the old ones finish and end |
 
-- A reload starts a fresh PHP process, so new code is used also with `opcache.validate_timestamps=0`. For the moment of the change both sets of workers are in memory.
+- A reload replaces every process, the first one as well (its process id stays), so new code is used also with `opcache.validate_timestamps=0`. For the moment of the change both sets of workers are in memory.
 - If the new workers do not start (a syntax error, an exception in the constructor), the old ones keep serving. The reason is in the log.
 - A worker that cannot start is tried again after 1, 2, 4 ... 30 seconds.
-- A reload reads `server.json` again, except `listen`, `socket-mode`, `backlog`, `pid-file` and `stop-timeout`. After a change of these, of the command line or of `src/Master.php`, restart. A mistake in the file is logged and the old workers stay.
+- A reload reads all of `server.json` again and uses an updated server too. Only a change of the command line, for example in the systemd unit, needs a restart. A mistake in the file is logged and the old workers stay. Coming from 1.1 or older, restart once.
 - The log goes to STDERR, with systemd to the journal.
 
 ### Production setup
@@ -166,7 +175,9 @@ Description=PHP application server (myapp)
 After=network.target
 
 [Service]
-ExecStart=/usr/bin/php -d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.validate_timestamps=0 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M /var/www/myapp/server.php --listen=unix:/run/myapp/app.sock --app=/var/www/myapp/App.php --workers=4 --max-requests=1000
+# How many connections may wait for a worker: the kernel's 4096 are gone when thousands of visitors come at once. The + is for root.
+ExecStartPre=-+/bin/sh -c 'read n < /proc/sys/net/core/somaxconn; [ "$$n" -ge 16384 ] || echo 16384 > /proc/sys/net/core/somaxconn'
+ExecStart=/usr/bin/php -d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.validate_timestamps=0 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M /var/www/myapp/server.php --listen=unix:/run/myapp/app.sock --app=/var/www/myapp/App.php --workers=4 --max-requests=1000 --request-timeout=300
 ExecReload=/bin/kill -HUP $MAINPID
 WorkingDirectory=/var/www/myapp
 RuntimeDirectory=myapp
@@ -218,7 +229,6 @@ Leave `proxy_buffering` and `proxy_request_buffering` on, which is the default: 
 - TLS, HTTP/2, WebSocket, static files: that is nginx's part
 - Streaming: a response is one string and is held in memory
 - `move_uploaded_file()` and `is_uploaded_file()`: PHP does not know these uploads. Use `rename()` or `copy()` with `tmp_name`
-- A time limit for a request. A page that hangs holds its worker until the server is stopped or reloaded
 - Background programs started with `exec()` inherit the listening socket. Over TCP the port stays in use until they end
 
 ### Upgrading from the first version
@@ -229,7 +239,7 @@ Leave `proxy_buffering` and `proxy_request_buffering` on, which is the default: 
 
 ### Tests and debugging
 ```bash
-php tests/run.php                   # all tests, about 45 seconds, Linux only
+php tests/run.php                   # all tests, about 60 seconds, Linux only
 php tests/run.php --filter=reload
 
 curl -i http://127.0.0.1:8080/
@@ -347,6 +357,7 @@ php server.php --help
 | `--read-timeout` | 30 | Header'ların gelmesi ve gövdedeki duraklama için saniye, sonra `408` |
 | `--write-timeout` | 30 | İstemcinin cevabı okumaya ara verebileceği saniye |
 | `--keep-alive` | 5 | Boştaki bağlantının tutulacağı saniye. 0: her cevaptan sonra kapat |
+| `--request-timeout` | 0 | Bir isteğin sürebileceği saniye. Aşılırsa worker'ı öldürülüp yenilenir, istemci cevap alamaz (nginx: `502`), sayfanın adı log'a yazılır. 0: sınır yok |
 | `--stop-timeout` | 30 | Durma ve yenilemede çalışan isteğe tanınan saniye, sonra öldürülür |
 | `--trusted-proxies` | 127.0.0.0/8,::1,unix | Proxy header'larına inanılacak adresler, ağlar veya `unix` |
 
@@ -356,14 +367,13 @@ php server.php --help
 
 **Kaç worker:** 4 çekirdekte, 64 bağlantıyla ölçüldü. Yalnız hesap yapan bir sayfa çekirdek başına 1-2 worker'dan sonra az kazanır (4 worker ile saniyede 72.000 istek, 6 ile 79.600, sonrasında artış yok). MySQL sorgusu yapan bir sayfa, veritabanı başka çekirdeklerdeyken, 4 worker ile 16.300'den 16 worker ile 35.000'e çıktı, 32 ile artmadı. Başka servisleri bekleyen sayfalar daha fazlasını ister: aynı anda bekleyen istek sayısı kadar. Her worker uygulamanın kendi kopyasını ve kendi veritabanı bağlantısını tutar.
 
-**Yavaş sayfalar, `max-workers`:** worker'ların çoğu yalnız beklediği halde bağlantılar kuyrukta kalıyorsa, saniyenin onda biri kadar sürede mevcut sayının yarısı kadar yeni worker açılır; bu, `max-workers`'a kadar sürer. Worker'lar hesap yapıyorsa sınır CPU'dur, yenisi açılmaz. 10 saniye boyunca bekleyen bağlantı olmazsa saniyede birkaç tanesi kapanır. 100 ms bekleyen bir sayfa ve 1.000 istemciyle ölçüldü: 64 worker ile saniyede 624 istek, `max-workers` 512 ile 4.990; bellek 108 MB yerine 680 MB. Tek çekirdekte MySQL'e yazma, 4 worker ve `max-workers` 32 ile 1.435'ten 2.500'e çıktı. Veritabanı bu kadar bağlantıya izin vermelidir (`max_connections`, MySQL'de varsayılan 151); `max-workers` bunun altında kalsın. Yenileme anında kısa süre iki takım birden çalışır.
+**Yavaş sayfalar, `max-workers`:** worker'ların çoğu yalnız beklediği halde bağlantılar kuyrukta kalıyorsa, saniyenin onda biri kadar sürede mevcut sayının yarısı kadar yeni worker açılır; bu, `max-workers`'a kadar sürer. Worker'lar hesap yapıyorsa sınır CPU'dur, yenisi açılmaz. 10 saniye boyunca bekleyen bağlantı olmazsa saniyede birkaç tanesi kapanır. 100 ms bekleyen bir sayfa ve 1.000 istemciyle ölçüldü: 64 worker ile saniyede 624 istek, `max-workers` 512 ile 4.990; bellek 108 MB yerine 680 MB. Tek çekirdekte MySQL'e yazma, 4 worker ve `max-workers` 32 ile 1.435'ten 2.500'e çıktı.
 
-**Aynı anda binlerce bağlantı:** çekirdeğin kuyruğunda beklerler, çoğu sistemde sınır 4096'dır. Üstünde nginx `502` döner. `install.sh` bunu yükseltir; elle:
-```bash
-echo "net.core.somaxconn = 16384" | sudo tee /etc/sysctl.d/60-php-application-server.conf
-sudo sysctl --system && sudo systemctl restart myapp
-```
-nginx'te de yer gerekir: `events` içinde `worker_connections 32768;` ve `worker_rlimit_nofile 65536;`. MySQL sorgusu yapan bir sayfada 10.000 istemciyle 5 saniyede 211.000 hatalı cevap sıfıra indi.
+Yer kalmayınca kendiliğinden durur:
+- **Bellek:** makinenin veya systemd/Docker sınırının (hangisi darsa) %15'inden azı boş kalacaksa yeni worker açılmaz. %5'in altında eklenenler kapanır. Boşa çıkan worker, isteklerin belleğini sisteme geri verir.
+- **Veritabanı:** her worker bir bağlantı tutar, MySQL varsayılan olarak 151 tanesine izin verir. `App` sınıfınıza kaç worker sığdığını söyleyen `maxWorkers(): ?int` metodunu ekleyin (örnek İngilizce bölümde); `null` dışında bir şey dönene kadar her istekten sonra sorulur. Metot yoksa `max-workers`'ı `max_connections`'ın altında tutun.
+
+**Aynı anda binlerce bağlantı:** çekirdeğin kuyruğunda beklerler, çoğu sistemde sınır 4096'dır. Üstünde nginx `502` döner. systemd birimindeki `ExecStartPre` satırı her açılışta yükseltir. nginx'te de yer gerekir: `events` içinde `worker_connections 32768;` ve `worker_rlimit_nofile 65536;`. İkisini de `install.sh` yapar; çekirdek sınırı düşükse sunucu açılışta söyler. MySQL sorgusu yapan bir sayfada 10.000 istemciyle 5 saniyede 211.000 hatalı cevap sıfıra indi.
 
 ### Sinyaller ve log
 | İlk sürece sinyal | Etkisi |
@@ -371,10 +381,10 @@ nginx'te de yer gerekir: `events` içinde `worker_connections 32768;` ve `worker
 | `SIGTERM`, `SIGINT` | Durma: çalışan istekler biter, sonra sunucu kapanır |
 | `SIGHUP`, `SIGUSR2` | Yenileme: yeni worker'lar başlar, hepsi hazır olunca eskiler işini bitirip kapanır |
 
-- Yenileme yeni bir PHP süreci başlatır; `opcache.validate_timestamps=0` ile de yeni kod kullanılır. Geçiş anında iki worker takımı birden bellektedir.
+- Yenileme ilk süreç dahil hepsini değiştirir (ilk sürecin numarası aynı kalır); `opcache.validate_timestamps=0` ile de yeni kod kullanılır. Geçiş anında iki worker takımı birden bellektedir.
 - Yeni worker'lar başlamazsa (sözdizimi hatası, constructor'da exception) eskiler çalışmaya devam eder. Nedeni log'dadır.
 - Başlayamayan worker 1, 2, 4 ... 30 saniye arayla yeniden denenir.
-- Yenileme `server.json`'ı yeniden okur; `listen`, `socket-mode`, `backlog`, `pid-file` ve `stop-timeout` hariç. Bunlar, komut satırı veya `src/Master.php` değiştiyse yeniden başlatın. Dosyadaki hata log'a yazılır, eski worker'lar çalışmaya devam eder.
+- Yenileme `server.json`'ın tamamını yeniden okur, güncellenen sunucuyu da devreye alır. Yalnız komut satırı (örneğin systemd birimi) değiştiyse yeniden başlatın. 1.1 ve öncesinden geçerken bir kez yeniden başlatın. Dosyadaki hata log'a yazılır, eski worker'lar çalışmaya devam eder.
 - Log STDERR'e yazılır, systemd ile journal'a gider.
 
 ### Üretim ortamı kurulumu
@@ -410,7 +420,6 @@ systemd birimi ve nginx ayarı İngilizce bölümdeki **Manual production setup*
 - TLS, HTTP/2, WebSocket, statik dosya: bunlar nginx'in işi
 - Akış (streaming): cevap tek bir metindir ve bellekte tutulur
 - `move_uploaded_file()` ve `is_uploaded_file()`: PHP bu yüklemeleri tanımaz. `tmp_name` ile `rename()` veya `copy()` kullanın
-- İstek süre sınırı. Takılan bir sayfa, sunucu durdurulana veya yenilenene kadar worker'ını tutar
 - `exec()` ile başlatılan arka plan programları dinleme soketini devralır. TCP'de onlar bitene kadar port dolu kalır
 
 ### İlk sürümden geçiş
@@ -421,7 +430,7 @@ systemd birimi ve nginx ayarı İngilizce bölümdeki **Manual production setup*
 
 ### Test ve hata ayıklama
 ```bash
-php tests/run.php                   # bütün testler, yaklaşık 45 saniye, yalnız Linux
+php tests/run.php                   # bütün testler, yaklaşık 60 saniye, yalnız Linux
 php tests/run.php --filter=reload
 
 curl -i http://127.0.0.1:8080/

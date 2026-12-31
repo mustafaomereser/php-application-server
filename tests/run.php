@@ -563,6 +563,75 @@ test('workers that wait are joined by more, and let go again', function () {
     same([], array_values($left), 'processes left');
 });
 
+test('the application can say how many workers its database allows', function () {
+    $server = new Server(2, extra: ['--max-workers=20']);
+    file_put_contents("$server->dir/limit", '3');
+    for ($i = 0; $i < 10; $i++) $server->get('/info');
+    $before = count($server->processes());
+    parallel(16, fn() => $server->get('/sleep?ms=300')->status)();
+    same($before + 1, count($server->processes()), 'processes');
+});
+
+test('the memory of a request goes back to the system', function () {
+    $server = new Server(1);
+    $pid    = $server->get('/info')->json['pid'];
+    $rss    = fn() => preg_match('/VmRSS:\s+(\d+)/', file_get_contents("/proc/$pid/status"), $m) ? $m[1] / 1024 : 0;
+    $before = $rss();
+    foreach ([60, 10] as $mb) { // at once, and in the next quiet moment
+        same('eaten', $server->get("/eat?mb=$mb")->body, 'answer');
+        usleep(600_000);
+        check($rss() < $before + 5, "MB more than before, after $mb", $rss() - $before);
+    }
+    same($pid, $server->get('/info')->json['pid'], 'the same worker');
+});
+
+test('a request that takes too long loses its worker, the others do not', function () {
+    $server = new Server(2, extra: ['--request-timeout=1']);
+    $start  = microtime(true);
+    same(0, $server->get('/sleep?ms=8000', timeout: 6)->status, 'no answer');
+    check(microtime(true) - $start < 4, 'ended in time', microtime(true) - $start);
+    check(str_contains($server->log(), 'GET /sleep?ms=8000 takes longer than 1 s'), 'the log names it', $server->log());
+    sleep(2); // idle workers are not late
+    same(1, substr_count($server->log(), 'died'), 'workers ended');
+    same([200, 200], [$server->get('/info')->status, $server->get('/sleep?ms=700')->status], 'answers afterwards');
+});
+
+test('16 a reload replaces the first process too, and leaves nothing open', function () {
+    $server = new Server(config: ['workers' => 1, 'pid-file' => 'pid', 'backlog' => 50]);
+    $open   = fn() => array_map(fn($pid) => count(scandir("/proc/$pid/fd")), array_slice($server->processes(), 0, 3));
+
+    $counts = [];
+    for ($i = 0; $i < 6; $i++) {
+        $socket = $server->connect();
+        send($socket, '/sleep?ms=600'); // answered by a pool that an earlier first process has started
+        usleep(100_000);
+        posix_kill($server->pid, SIGHUP);
+        same('slept', receive($socket)->body, 'the running request');
+        for ($j = 0; $j < 60 && count($server->processes()) !== 3; $j++) usleep(50_000);
+        $counts[] = $open();
+    }
+    same($counts[1], $counts[5], 'open files of the first process, pool and worker');
+    same($server->pid, (int) file_get_contents("$server->dir/pid"), 'process id');
+
+    // An option of the first process itself: another port.
+    $probe = stream_socket_server('tcp://127.0.0.1:0');
+    $other = (int) substr(strrchr(stream_socket_get_name($probe, false), ':'), 1);
+    fclose($probe);
+    $server->config(['workers' => 1, 'listen' => "127.0.0.1:$other"]);
+    posix_kill($server->pid, SIGHUP);
+    usleep(1_200_000);
+    check(!@stream_socket_client("tcp://127.0.0.1:$server->port", $errno, $error, 1), 'the old port is closed');
+    $server->port = $other;
+    same(200, $server->get('/info')->status, 'the new port');
+    check(!is_file("$server->dir/pid"), 'the pid file that is not wanted any more');
+
+    // Its end takes the workers along, reloaded or not.
+    $all = $server->processes();
+    posix_kill($server->pid, SIGKILL);
+    for ($i = 0; $i < 40 && ($left = array_filter($all, fn($pid) => is_dir("/proc/$pid") && !str_contains((string) @file_get_contents("/proc/$pid/stat"), ') Z '))); $i++) usleep(100_000);
+    same([], array_values($left), 'processes left');
+});
+
 test('workers that compute are not joined by more', function () {
     $server = new Server((int) shell_exec('nproc') + 2, extra: ['--max-workers=60']);
     $before = count($server->processes());

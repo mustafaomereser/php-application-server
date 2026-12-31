@@ -5,10 +5,15 @@
  * connection that arrives during a reload waits in the queue and is not refused.
  *
  * SIGTERM, SIGINT: graceful stop. SIGHUP, SIGUSR2: graceful reload.
+ *
+ * A reload replaces this process as well, by exec(): the process id, the socket and the running
+ * workers stay, the code and all options are new.
  */
 final class Master
 {
     private const START_TIMEOUT = 60;
+    private const HANDOVER      = 'PHP_APPLICATION_SERVER_HANDOVER';
+    private const SIGNALS       = [SIGTERM, SIGINT, SIGHUP, SIGUSR2];
 
     /** @var array<int, object> pools that are starting, serving or finishing their last requests */
     private array $pools = [];
@@ -23,12 +28,15 @@ final class Master
 
     public function run(): void
     {
-        $this->listen();
+        $handover = json_decode((string) getenv(self::HANDOVER), true);
+        putenv(self::HANDOVER);
+        $handover ? $this->takeOver($handover) : $this->listen();
 
         pcntl_async_signals(true);
         foreach ([SIGTERM, SIGINT] as $signal) pcntl_signal($signal, function () { $this->stop = true; });
         foreach ([SIGHUP, SIGUSR2] as $signal) pcntl_signal($signal, function () { $this->reload = true; });
         pcntl_signal(SIGCHLD, function () {}); // only to wake up the select below
+        pcntl_sigprocmask(SIG_UNBLOCK, self::SIGNALS); // blocked by handOver()
 
         $workers = $this->options['workers'] . ($this->options['max-workers'] > $this->options['workers'] ? " to {$this->options['max-workers']}" : '');
         server_log("Listening on {$this->options['listen']} (workers: $workers, max requests: {$this->options['max-requests']})");
@@ -38,7 +46,7 @@ final class Master
         $this->startPool();
 
         while (true) {
-            $read = array_map(fn($pool) => $pool->status, $this->pools);
+            $read = array_filter(array_map(fn($pool) => $pool->status, $this->pools)); // none after a reload, SIGCHLD wakes us
             $none = null;
             if ($read) @stream_select($read, $none, $none, 1);
             else usleep(100_000);
@@ -52,6 +60,8 @@ final class Master
             }
             if ($this->reload) {
                 $this->reload = false;
+                if (!$this->handOver()) continue;
+                // Only without /proc: the process stays, and with it its own code and options.
                 server_log('Reload: starting new workers');
                 // One that is still starting has read older files than this reload is about.
                 foreach ($this->pools as $pool) if ($pool->state === 'starting') $this->stopPool($pool);
@@ -63,6 +73,77 @@ final class Master
         if ($path = $this->socketPath()) @unlink($path);
         if ($this->options['pid-file'] !== '') @unlink($this->options['pid-file']);
         server_log('Stopped');
+    }
+
+    /**
+     * Starts this process anew in its place. Returns true when that is not possible here and the
+     * workers have to be replaced without it, false when the new code cannot be used.
+     */
+    private function handOver(): bool
+    {
+        if (!function_exists('pcntl_exec') || !$this->listenerToStdin()) return true;
+
+        // A mistake there would end the server, so it is tried in another process.
+        $flags   = $this->phpFlags();
+        $process = proc_open([PHP_BINARY, ...$flags, $this->argv[0], '--try', ...array_slice($this->argv, 1)], [['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], STDERR], $pipes);
+        if (!$process || proc_close($process) !== 0) {
+            server_log('Reload failed, see above. The old workers keep serving.');
+            return false;
+        }
+
+        $pools = array_map(fn($pool) => ['pid' => $pool->pid, 'state' => $pool->state, 'deadline' => $pool->deadline], array_values($this->pools));
+        $state = json_encode(['listen' => $this->options['listen'], 'pid-file' => $this->options['pid-file'], 'pools' => $pools]);
+
+        // A signal that arrives before the new code has its handlers waits, instead of ending the process.
+        pcntl_sigprocmask(SIG_BLOCK, self::SIGNALS);
+        // The shell closes what exec() would leave open: PHP keeps the file it runs, one more with every reload.
+        @pcntl_exec('/bin/sh', ['-c', 'exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; exec "$@"', 'sh', PHP_BINARY, ...$flags, ...$this->argv], [self::HANDOVER => $state] + getenv());
+        pcntl_sigprocmask(SIG_UNBLOCK, self::SIGNALS);
+        server_log('exec failed: ' . pcntl_strerror(pcntl_get_last_error()));
+        return true;
+    }
+
+    /**
+     * The one descriptor that has to survive exec(), as number 0. PHP can use any inherited number,
+     * but closes only 0, 1 and 2: another one would stay open for ever, and one more with every reload.
+     */
+    private function listenerToStdin(): bool
+    {
+        if ($this->listener === STDIN) return true;
+        $inode = fstat($this->listener)['ino'];
+        foreach (@scandir('/proc/self/fd') ?: [] as $number) {
+            if (!ctype_digit($number) || (@stat("/proc/self/fd/$number")['ino'] ?? 0) !== $inode) continue;
+            if (is_resource(STDIN)) fclose(STDIN);
+            $copy = fopen("php://fd/$number", 'r+'); // takes the lowest free number
+            if (!$copy || (@stat('/proc/self/fd/0')['ino'] ?? 0) !== $inode) return false;
+            fclose($this->listener);
+            $this->listener = $copy;
+            return true;
+        }
+        return false;
+    }
+
+    /** The other side of handOver(). */
+    private function takeOver(array $state): void
+    {
+        if ($state['listen'] === $this->options['listen']) {
+            $this->listener = STDIN;
+            socket_listen(socket_import_stream(STDIN), $this->options['backlog']); // it may have changed
+            if ($path = $this->socketPath()) chmod($path, octdec($this->options['socket-mode']));
+        } else {
+            fclose(STDIN);
+            fopen('/dev/null', 'r');
+            $this->listen();
+            if (str_starts_with($state['listen'], 'unix:')) @unlink(substr($state['listen'], 5));
+        }
+        if ($state['pid-file'] !== '' && $state['pid-file'] !== $this->options['pid-file']) @unlink($state['pid-file']);
+
+        server_log('Reload: starting new workers');
+        foreach ($state['pools'] as $pool) {
+            $this->pools[] = $pool = (object) ($pool + ['process' => null, 'control' => null, 'status' => null]);
+            // One that is still starting has read older files than this reload is about.
+            if ($pool->state === 'starting') $this->stopPool($pool);
+        }
     }
 
     private function socketPath(): ?string
@@ -98,7 +179,7 @@ final class Master
         $script  = $this->argv[0][0] === '/' ? $this->argv[0] : getcwd() . '/' . $this->argv[0];
         $command = [PHP_BINARY, ...$this->configFlags(), ...$this->phpFlags(), $script, '--pool', ...array_slice($this->argv, 1)];
 
-        // stdin: closes when this process stops the pool, or dies. 3: the listener. 4: the pool reports here.
+        // stdin: closes when this process dies, or on exec(). 3: the listener. 4: the pool reports here.
         $process = proc_open($command, [0 => ['pipe', 'r'], 3 => $this->listener, 4 => ['pipe', 'w']], $pipes);
         if (!$process) {
             server_log('Cannot start a php process, trying again');
@@ -108,8 +189,9 @@ final class Master
         stream_set_blocking($pipes[4], false);
 
         $this->pools[] = (object) [
-            'process'  => $process,
-            'control'  => $pipes[0],
+            'process'  => $process, // only to keep it: PHP waits for the process when this goes
+            'pid'      => proc_get_status($process)['pid'],
+            'control'  => $pipes[0], // only to keep it open
             'status'   => $pipes[4],
             'state'    => 'starting',
             'deadline' => microtime(true) + self::START_TIMEOUT,
@@ -147,12 +229,12 @@ final class Master
         if ($pool->state === 'stopping') return;
         $pool->state    = 'stopping';
         $pool->deadline = microtime(true) + $this->options['stop-timeout'] + 5;
-        fclose($pool->control);
+        posix_kill($pool->pid, SIGUSR1);
     }
 
     private function check(int $id, object $pool): void
     {
-        $report = $pool->state === 'stopping' ? '' : (string) fgets($pool->status);
+        $report = $pool->state === 'stopping' || !$pool->status ? '' : (string) fgets($pool->status);
 
         if ($report === "ready\n") {
             $pool->state = 'serving';
@@ -168,11 +250,10 @@ final class Master
                 $this->stopPool($pool);
             }
         }
-        if ($pool->state === 'stopping' && $late) proc_terminate($pool->process, SIGKILL);
+        if ($pool->state === 'stopping' && $late) posix_kill($pool->pid, SIGKILL);
 
-        if (!proc_get_status($pool->process)['running']) {
+        if (pcntl_waitpid($pool->pid, $status, WNOHANG) !== 0) {
             if ($pool->state !== 'stopping') server_log('The worker pool died');
-            proc_close($pool->process);
             unset($this->pools[$id]);
         }
     }

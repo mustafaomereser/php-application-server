@@ -36,6 +36,7 @@ final class Worker
     private const MAX_CONNECTIONS = 200; // select() can watch 1024 descriptors
     private const DRAIN_SECONDS   = 2;
     private const FINISH_SECONDS  = 5;   // for half received requests when the worker ends
+    private const GROWN_BYTES     = 16 << 20; // a request that needed this much more does not leave it to a quiet moment
     private const FRESH_SECONDS   = 1;   // for the first bytes of a new connection when the worker ends
 
     /** The worker this process is. */
@@ -59,12 +60,15 @@ final class Worker
     private bool $hadSession     = false;
     private int $requests        = 0;
     private int $maxRequests;
+    private int $held   = 0;     // memory after the last purge
+    private bool $clean = true;  // no request since then
+    private bool $asksLimit = false; // the application has a maxWorkers() that has not answered yet
     private bool $signalled = false;
     private bool $ending    = false;
     private float $endsAt   = 0;
 
     /** The streams stay referenced here, their descriptors close with them. */
-    public function __construct(private array $options, private $listenerStream, private $stopStream, private $reports)
+    public function __construct(private array $options, private $listenerStream, private $stopStream, private $reports, private ?Closure $doing = null)
     {
         $this->listener   = socket_import_stream($listenerStream);
         $this->stopSocket = socket_import_stream($stopStream);
@@ -98,8 +102,10 @@ final class Worker
         // Created here, after the fork: a database connection it opens belongs to this worker alone.
         $this->app         = new App();
         $this->outputLevel = ob_get_level();
+        $this->asksLimit   = method_exists($this->app, 'maxWorkers') && $this->options['max-workers'] > $this->options['workers'];
         // The application's error handler must not see the server's own warnings, some throw on them.
         set_error_handler(null);
+        $this->purge();
         fwrite($this->reports, 'ready ' . getmypid() . "\n");
 
         while (!$this->ending || $this->connections) $this->tick();
@@ -110,7 +116,10 @@ final class Worker
         // An idle worker waits in accept(): for a new connection the kernel wakes one worker there, but all that
         // wait in select(). Now and then it has to go on to the select, which also watches the stop socket.
         if ($this->waitInAccept && !$this->connections && !$this->ending && $this->accepts++ < self::ACCEPTS_IN_ROW) {
-            if (!$this->accept()) $this->accepts = self::ACCEPTS_IN_ROW;
+            if (!$this->accept()) {
+                $this->accepts = self::ACCEPTS_IN_ROW;
+                if (!$this->clean) $this->purge();
+            }
             return;
         }
         $this->accepts = 0;
@@ -259,6 +268,7 @@ final class Worker
     private function answer(Connection $connection, object $raw): void
     {
         $this->current = $connection;
+        if ($this->doing) ($this->doing)(microtime(true) . " $raw->method $raw->target");
         if ($this->idle) $this->closeIdle();
 
         $wanted    = strtolower($raw->headers['connection'] ?? '');
@@ -288,6 +298,9 @@ final class Worker
         $this->send($connection);
 
         $this->reset();
+        if ($this->doing) ($this->doing)('0');
+        $this->clean = false;
+        if (memory_get_usage(true) > $this->held + self::GROWN_BYTES) $this->purge();
         if ($last) $this->end();
     }
 
@@ -413,6 +426,25 @@ final class Worker
         }
     }
 
+    /**
+     * PHP keeps what a request has freed, and objects that point at each other until there are 10,000.
+     * Both go back to the system when the worker has nothing to do, the client has its answer.
+     */
+    private function purge(): void
+    {
+        restore_error_handler();
+        try {
+            gc_collect_cycles(); // may run destructors of the application
+        } catch (Throwable $e) {
+            server_log("A destructor failed: $e");
+        } finally {
+            set_error_handler(null);
+        }
+        gc_mem_caches();
+        $this->held  = memory_get_usage(true);
+        $this->clean = true;
+    }
+
     /** Nothing of a request may be left for the next one, which is somebody else's. */
     private function reset(): void
     {
@@ -423,6 +455,10 @@ final class Worker
         restore_error_handler();
         try {
             $this->app->reset();
+            if ($this->asksLimit && ($limit = $this->app->maxWorkers()) !== null) {
+                $this->asksLimit = false;
+                @fwrite($this->reports, 'limit ' . (int) $limit . "\n");
+            }
         } catch (Throwable $e) {
             // What is left in the application is unknown now, a new worker is the safe answer.
             server_log("App::reset() failed, replacing this worker: $e");

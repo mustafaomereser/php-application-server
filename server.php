@@ -27,6 +27,7 @@ const OPTIONS = [
     'read-timeout'    => ['30', 'seconds for the headers to arrive, and for a pause in the body'],
     'write-timeout'   => ['30', 'seconds a client may stop reading the response'],
     'keep-alive'      => ['5', 'seconds an idle connection is kept, 0 = close after each response'],
+    'request-timeout' => ['0', 'seconds a request may take, then its worker is killed and replaced; 0 = no limit'],
     'stop-timeout'    => ['30', 'seconds a running request gets to finish on stop and reload'],
     'trusted-proxies' => ['127.0.0.0/8,::1,unix', 'peers whose X-Real-IP / X-Forwarded-* are believed'],
 ];
@@ -133,7 +134,7 @@ function read_options(array $args): array
         if (!preg_match('/^(\d+)([KMG]?)$/i', $options[$name], $m)) usage_error("--$name wants a size like 512K or 16M");
         $options[$name] = $m[1] * ['' => 1, 'K' => 1 << 10, 'M' => 1 << 20, 'G' => 1 << 30][strtoupper($m[2])];
     }
-    foreach (['port', 'workers', 'max-workers', 'max-requests', 'backlog', 'read-timeout', 'write-timeout', 'keep-alive', 'stop-timeout'] as $name) {
+    foreach (['port', 'workers', 'max-workers', 'max-requests', 'backlog', 'read-timeout', 'write-timeout', 'keep-alive', 'request-timeout', 'stop-timeout'] as $name) {
         if (!ctype_digit($options[$name])) usage_error("--$name wants a number");
         $options[$name] = (int) $options[$name];
     }
@@ -169,6 +170,10 @@ if (($args[0] ?? '') === '--pool') {
     // In the worker, so a reload gets the new code. In the global scope, because the file may define global variables.
     require $options['app'];
     Worker::$self->run();
+} elseif (($args[0] ?? '') === '--try') {
+    // Before a reload: whether this file, the others and server.json can be read.
+    foreach (['Http', 'Worker', 'Pool'] as $class) require __DIR__ . "/src/$class.php";
+    read_options(array_slice($args, 1));
 } else {
     (new Master(read_options($args), $argv))->run();
 }
