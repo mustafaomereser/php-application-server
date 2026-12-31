@@ -27,6 +27,8 @@ final class Worker
 {
     /** A client usually writes right after connecting. Waiting this long for it keeps a fresh connection from being parked. */
     private const FIRST_BYTES_US = 5000;
+    /** An upload arrives in many pieces. As long as they follow at once it is not parked, up to this long. */
+    private const FIRST_READ_SECONDS = 0.1;
     /** How long an idle worker waits in accept() before it looks whether it has to stop, and after how many connections. */
     private const ACCEPT_WAIT_US  = 200_000;
     private const ACCEPTS_IN_ROW  = 16;
@@ -159,28 +161,34 @@ final class Worker
         $connection->deadline = microtime(true) + $this->options['read-timeout'];
 
         $this->connections[spl_object_id($socket)] = $connection;
-        $this->receive($connection, true);
+
+        // Parked, it would have to wait for whatever this worker takes next.
+        $until = microtime(true) + self::FIRST_READ_SECONDS;
+        while ($this->receive($connection, true) && !$connection->close && ($connection->head || $connection->in !== '')) {
+            if (microtime(true) > $until) break;
+        }
         return true;
     }
 
-    private function receive(Connection $connection, bool $fresh = false): void
+    /** Returns whether something arrived. */
+    private function receive(Connection $connection, bool $fresh = false): bool
     {
         $length = @socket_recv($connection->socket, $data, 65536, MSG_DONTWAIT);
         if ($length === false && $fresh) {
             $read = [$connection->socket];
             $none = null;
-            if (!@socket_select($read, $none, $none, 0, self::FIRST_BYTES_US)) return;
+            if (!@socket_select($read, $none, $none, 0, self::FIRST_BYTES_US)) return false;
             $length = @socket_recv($connection->socket, $data, 65536, MSG_DONTWAIT);
         }
         if ($length === false && in_array(socket_last_error($connection->socket), [SOCKET_EAGAIN, SOCKET_EINTR], true)) {
             socket_clear_error($connection->socket);
-            return;
+            return false;
         }
         if (!$length) {
             $this->close($connection);
-            return;
+            return false;
         }
-        if ($connection->drain) return;
+        if ($connection->drain) return true;
 
         if ($connection === $this->idle) {
             $this->idle           = null;
@@ -190,6 +198,7 @@ final class Worker
 
         $connection->in .= $data;
         $this->serve($connection);
+        return true;
     }
 
     /** Answers every complete request in the buffer; a client may send several at once. */
