@@ -1,6 +1,6 @@
 git pull
 sudo cp -r ~/myapp/. /var/www/myphpapp/
-sudo systemctl restart myphpapp
+sudo systemctl reload myphpapp
 
 -- 
 

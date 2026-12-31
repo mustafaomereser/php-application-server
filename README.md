@@ -3,385 +3,330 @@
 ## English Version
 
 ### Description
-> **Mini PHP Application Server** – A lightweight, long-running PHP server built for your custom framework. The application boots once and stays in memory, handling requests at high performance. It uses a multi-worker, event-loop architecture, providing a minimalist alternative to Laravel Octane or RoadRunner.
+A small application server in plain PHP. Your application is constructed once per worker process, stays in memory, and answers many requests. It is meant to run behind nginx.
+
+### How it works
+- The first process opens the listening socket and never loads your application. It starts a second PHP process that forks the workers.
+- All workers wait on the same socket. A worker takes a connection only when it is free and runs one request at a time, so a request does not wait behind a slow page while another worker has nothing to do.
+- Connections that wait for the client (half a request, a slow reader) are set aside and do not hold a worker.
+- The number of workers is the number of requests that run at the same time.
 
 ### Features
-- Long-running PHP application (boot once)
-- Multi-worker support for concurrent requests
-- Event-loop architecture (stream_select, non-blocking)
-- Keep-alive connection support
-- Automatic superglobal population ($_GET, $_POST, $_FILES, $_SERVER, $_REQUEST)
-- File upload support (multipart/form-data)
-- JSON and form-urlencoded body parsing
-- Request reset mechanism to prevent state leakage
-- Memory leak prevention via configurable max requests per worker
-- ACME challenge support for automatic SSL via Certbot
-- Systemd service for daemonized backend
-- Nginx upstream keepalive for maximum performance
+- Superglobals like under PHP-FPM: `$_GET`, `$_POST`, `$_FILES`, `$_COOKIE`, `$_REQUEST`, `$_SERVER`
+- `multipart/form-data`, form and JSON bodies (JSON objects and arrays go to `$_POST`), chunked bodies
+- Keep-alive, pipelined requests, `HEAD`, `Expect: 100-continue`
+- Limits for headers and body, `400` for malformed requests
+- Workers are replaced after `maxRequests`, and when they die
+- Graceful stop, and reload to new code without refusing a request
+- After each request the superglobals, session, response code, `header()` list and uploaded temporary files are cleaned up, and `App::reset()` is called for the rest
 
 ### Requirements
-- PHP 8.x or higher
-- Linux / macOS (Windows not fully supported due to `pcntl_fork`)
-- Nginx for reverse proxy
-- Domain with DNS A/CNAME pointing to your server
+- PHP 8.2 or higher (CLI) with the extensions `pcntl`, `posix` and `sockets`
+- Linux. macOS has the needed functions too, but the server is not tested there: `-d` flags are not passed on to the workers, put them in `php.ini`. Windows: use WSL.
+- nginx in front, for TLS, static files and slow clients
 
-### Installation
-```bash
-# Clone your project
-git clone <your-repo-url> myapp
-cd myapp
+### The application
+`App.php` defines a class `App`:
 
-# Make scripts executable
-chmod +x server.php install.sh
-
-# Start the server manually (development)
-php server.php
-# or with custom options:
-php server.php [port] [workers] [maxRequests]
-# example: php server.php 8080 4 1000
+```php
+class App
+{
+    public function __construct() {}                                    // once per worker: load the framework, connect to the database
+    public function handle(object $req, bool $keepAlive): string {}     // returns the whole HTTP response, status line included
+    public function reset(): void {}                                    // after every request: forget everything about it
+}
 ```
 
-### Parameters
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| port | 8080 | TCP port to listen on |
-| workers | 4 | Number of worker processes |
-| maxRequests | 1000 | Requests per worker before restart (memory leak prevention) |
+`$req` has `method`, `uri` (without the query string), `fullUri`, `headers` (lower case names), `query`, `body`, `contentType`.
 
-### Production Setup (Recommended)
+- `header()`, `setcookie()` and `http_response_code()` can be called but are not sent. Put headers and cookies in the string you return.
+- Send a `Content-Length`. Without one the connection is closed after the response.
+- What you `echo` outside of an output buffer goes to the log.
+- Static properties and globals live on into the next request, which belongs to somebody else. Clear them in `reset()`.
+- An exception from `handle()` is logged and answered with a plain `500`. After `exit()` or a fatal error the worker is replaced. If `reset()` throws, the worker is replaced too.
+- `WORKER_ID` is the number of the worker.
+
+### Start
 ```bash
-# Run the automated installer
+php server.php                      # 127.0.0.1:8080, 20 workers
+php server.php 8080 4 1000          # [port] [workers] [maxRequests]
+php server.php --listen=unix:/run/myapp/app.sock --workers=4
+php server.php --help
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--port` | 8080 | TCP port on 127.0.0.1, same as the first argument |
+| `--workers` | 20 | Worker processes, same as the second argument |
+| `--max-requests` | 1000 | A worker is replaced after this many requests (up to 10 % earlier, so that not all go at once). 0: never. Same as the third argument |
+| `--listen` | | `host:port` or `unix:/path`, instead of the port |
+| `--socket-mode` | 0660 | File mode of the unix socket. nginx needs write access |
+| `--backlog` | 4096 | Connections that may wait for a free worker. The kernel caps it at `net.core.somaxconn` |
+| `--app` | App.php | File with the `App` class. Default: in the current directory, else next to `server.php` |
+| `--max-head` | 16K | Largest request line and headers together, above it `431` |
+| `--max-body` | 16M | Largest request body, above it `413`. Bodies are held in memory |
+| `--read-timeout` | 30 | Seconds for the headers to arrive, and for a pause in the body, then `408` |
+| `--write-timeout` | 30 | Seconds a client may stop reading the response |
+| `--keep-alive` | 5 | Seconds an idle connection is kept. 0: close after each response |
+| `--stop-timeout` | 30 | Seconds a running request gets to finish on stop and reload, then it is killed |
+| `--trusted-proxies` | 127.0.0.0/8,::1,unix | Addresses, networks or `unix` whose proxy headers are believed |
+
+`upload_max_filesize` and `post_max_size` do not apply, `--max-body` does. `max_file_uploads` and `max_input_vars` do.
+
+**Behind a proxy:** for a trusted peer `REMOTE_ADDR` comes from `X-Real-IP` (else from the last entry of `X-Forwarded-For`), and `HTTPS` and `SERVER_PORT` from `X-Forwarded-Proto`. Without that header the request counts as plain `http`.
+
+**How many workers:** measured on 4 cores with 64 connections. A page that only computes gains little above 1 to 2 workers per core (72,000 requests/s with 4 workers, 79,600 with 6, no more after that). A page with a MySQL query, the database running on other cores, went from 16,300 requests/s with 4 workers to 35,000 with 16, and not higher with 32. Pages that wait for other services need more, about as many as are waiting at the same time. Every worker holds its own copy of the application and its own database connection.
+
+### Signals and logs
+| Signal to the first process | Effect |
+|--------|--------|
+| `SIGTERM`, `SIGINT` | Stop: running requests finish, then the server ends |
+| `SIGHUP`, `SIGUSR2` | Reload: new workers start, and when all of them are ready the old ones finish and end |
+
+- A reload starts a fresh PHP process, so new code is used also with `opcache.validate_timestamps=0`. For the moment of the change both sets of workers are in memory.
+- If the new workers do not start (a syntax error, an exception in the constructor), the old ones keep serving. The reason is in the log.
+- A worker that cannot start is tried again after 1, 2, 4 ... 30 seconds.
+- A reload does not change the options and does not replace the first process. After a change of the options or of `src/Master.php`, restart.
+- The log goes to STDERR, with systemd to the journal.
+
+### Production setup
+```bash
 bash install.sh
 ```
 
-The installer will prompt for:
-- App name (used for directory, service, and Nginx config names)
-- Backend port
-- Domain name
+It asks for the app name, workers, max requests, domain and e-mail address, then:
+1. installs PHP, nginx and Certbot if they are missing
+2. copies the directory to `/var/www/<app>`, without `.git` and `*.pem`
+3. creates and starts the systemd service
+4. sets up nginx on port 80, gets the certificate, and adds the TLS part
 
-It will automatically:
-1. Install PHP, Nginx, Certbot if missing
-2. Copy app to `/var/www/<appname>/`
-3. Create and enable systemd service
-4. Configure Nginx with upstream keepalive
-5. Obtain SSL certificate via Certbot
-6. Enable SSL session tickets for faster reconnects
+It can be run again; an existing certificate is kept.
 
-### Manual Production Setup
-
-1. **Systemd service**
+**Deploy:** copy the new code to `/var/www/<app>`, then
 ```bash
-sudo nano /etc/systemd/system/myapp.service
+sudo systemctl reload myapp
 ```
+If you deploy by switching a symlink, pass the path through the symlink as `--app=/var/www/myapp/current/App.php`.
+
+### Manual production setup
+
+**systemd**, `/etc/systemd/system/myapp.service`:
 ```ini
 [Unit]
-Description=Mini PHP App Server
+Description=PHP application server (myapp)
 After=network.target
 
 [Service]
-ExecStart=/usr/bin/php /var/www/myapp/server.php 8080 4 1000
+ExecStart=/usr/bin/php -d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.validate_timestamps=0 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M /var/www/myapp/server.php --listen=unix:/run/myapp/app.sock --app=/var/www/myapp/App.php --workers=4 --max-requests=1000
+ExecReload=/bin/kill -HUP $MAINPID
 WorkingDirectory=/var/www/myapp
-Restart=always
+RuntimeDirectory=myapp
 User=www-data
 Group=www-data
+Restart=always
+KillMode=mixed
+TimeoutStopSec=40
 
 [Install]
 WantedBy=multi-user.target
 ```
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable myapp
-sudo systemctl start myapp
+sudo systemctl enable --now myapp
 ```
+If a page behaves differently than under PHP-FPM, try it without the two `jit` settings first.
 
-2. **Nginx config**
+**nginx**:
 ```nginx
 upstream myapp_backend {
-    server 127.0.0.1:8080;
-    keepalive 32;
-    keepalive_requests 1000;
-    keepalive_timeout 65s;
-}
-
-server {
-    listen 80;
-    server_name yourdomain.com www.yourdomain.com;
-
-    location /.well-known/acme-challenge/ {
-        root /var/www/myapp;
-        allow all;
-    }
-
-    location / {
-        return 301 https://$host$request_uri;
-    }
+    # No keepalive: a worker serves one connection at a time, and a new one always goes to a free worker.
+    server unix:/run/myapp/app.sock;
 }
 
 server {
     listen 443 ssl;
-    server_name yourdomain.com www.yourdomain.com;
+    server_name yourdomain.com;
 
     ssl_certificate /etc/letsencrypt/live/yourdomain.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/yourdomain.com/privkey.pem;
-    include /etc/letsencrypt/options-ssl-nginx.conf;
-    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
-    ssl_session_ticket_key /etc/nginx/ssl_ticket.key;
+
+    client_max_body_size 16m;   # same as --max-body
 
     location / {
         proxy_pass http://myapp_backend;
         proxy_http_version 1.1;
-        proxy_set_header Connection "";
+        proxy_set_header Connection close;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_buffering off;
-        proxy_request_buffering off;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
 }
 ```
+Leave `proxy_buffering` and `proxy_request_buffering` on, which is the default: nginx then waits for slow clients. A unix socket is faster here than TCP, because every request opens a connection.
 
-3. **SSL session ticket key**
+### Not supported
+- TLS, HTTP/2, WebSocket, static files: that is nginx's part
+- Streaming: a response is one string and is held in memory
+- `move_uploaded_file()` and `is_uploaded_file()`: PHP does not know these uploads. Use `rename()` or `copy()` with `tmp_name`
+- A time limit for a request. A page that hangs holds its worker until the server is stopped or reloaded
+- Background programs started with `exec()` inherit the listening socket. Over TCP the port stays in use until they end
+
+### Upgrading from the first version
+- It listens on `127.0.0.1` and not on `0.0.0.0`. For the old behaviour: `--listen=0.0.0.0:8080`.
+- `HTTPS` was always `on`. Now nginx has to send `X-Forwarded-Proto`, see above.
+- Remove `keepalive` from the nginx upstream and set `Connection close`.
+- The application is constructed in each worker, not once before all of them.
+
+### Tests and debugging
 ```bash
-sudo openssl rand 80 | sudo tee /etc/nginx/ssl_ticket.key > /dev/null
-sudo chmod 600 /etc/nginx/ssl_ticket.key
-```
+php tests/run.php                   # all tests, about 25 seconds, Linux only
+php tests/run.php --filter=reload
 
-4. **Enable SSL session tickets in Certbot config**
-```bash
-sudo sed -i 's/ssl_session_tickets off/ssl_session_tickets on/' /etc/letsencrypt/options-ssl-nginx.conf
-```
-
-```bash
-sudo nginx -t && sudo systemctl reload nginx
-```
-
----
-
-### Service Management
-
-```bash
-# Start
-sudo systemctl start myapp
-
-# Stop
-sudo systemctl stop myapp
-
-# Restart
-sudo systemctl restart myapp
-
-# Reload Nginx
-sudo systemctl reload nginx
-
-# Restart both
-sudo systemctl restart myapp && sudo systemctl reload nginx
-
-# Status
-sudo systemctl status myapp
-
-# Live logs
+curl -i http://127.0.0.1:8080/
+curl -i --unix-socket /run/myapp/app.sock http://localhost/
 sudo journalctl -u myapp -f
 ```
-
----
-
-### Testing & Debugging
-
-**Basic response test (bypass Nginx):**
-```bash
-curl -w "\nTTFB: %{time_starttransfer}s | Total: %{time_total}s\n" http://localhost:8080/ -s -o /dev/null
-```
-
-**Keep-alive test (bypass Nginx):**
-```bash
-curl -w "\nTTFB: %{time_starttransfer}s | Total: %{time_total}s\n" \
-  -H "Connection: keep-alive" http://localhost:8080/ -s -o /dev/null
-```
-
-**Full HTTPS test:**
-```bash
-curl -w "\nTTFB: %{time_starttransfer}s | Total: %{time_total}s\n" \
-  https://yourdomain.com/ -s -o /dev/null
-```
-
-**Detailed timing breakdown:**
-```bash
-curl -w "\ndns: %{time_namelookup}s | connect: %{time_connect}s | ssl: %{time_appconnect}s | ttfb: %{time_starttransfer}s | total: %{time_total}s\n" \
-  https://yourdomain.com/ -s -o /dev/null
-```
-
-**Keep-alive with multiple requests:**
-```bash
-curl -w "\nTTFB: %{time_starttransfer}s\n" https://yourdomain.com/ -s -o /dev/null
-curl -w "\nTTFB: %{time_starttransfer}s\n" https://yourdomain.com/ -s -o /dev/null --keepalive-time 30
-curl -w "\nTTFB: %{time_starttransfer}s\n" https://yourdomain.com/ -s -o /dev/null --keepalive-time 30
-```
-
-**Check response headers:**
-```bash
-curl -v http://localhost:8080/ 2>&1 | grep "< "
-curl -v -H "Connection: keep-alive" http://localhost:8080/ 2>&1 | grep "< "
-```
-
-**Check Nginx upstream keepalive (new TCP connections per request):**
-```bash
-# Terminal 1 - watch for SYN packets
-sudo tcpdump -i lo port 8080 -n 2>/dev/null | grep "Flags \[S\]"
-
-# Terminal 2 - send requests
-curl -s -o /dev/null https://yourdomain.com/
-curl -s -o /dev/null https://yourdomain.com/
-curl -s -o /dev/null https://yourdomain.com/
-# If keepalive works: only 1 SYN per session, not per request
-```
-
-**Check what Nginx sends upstream:**
-```bash
-sudo tcpdump -i lo port 8080 -A -n 2>/dev/null | grep "Connection:"
-# Should be empty (Connection header stripped) not "Connection: close"
-```
-
-**Monitor worker CPU and memory:**
-```bash
-top -p $(pgrep -d',' php)
-# All workers should show ~0% CPU when idle, S (sleeping) state
-```
-
-**Nginx timing log setup:**
-```bash
-# Add to http{} block in /etc/nginx/nginx.conf:
-# log_format timing '$remote_addr "$request" $status upstream_response=$upstream_response_time request=$request_time';
-# access_log /var/log/nginx/timing.log timing;
-
-sudo tail -f /var/log/nginx/timing.log
-```
-
-**Check Nginx config:**
-```bash
-sudo nginx -T | grep -E "upstream|keepalive|proxy_http_version|Connection"
-```
-
-**Check SSL session tickets:**
-```bash
-curl -v https://yourdomain.com/ 2>&1 | grep -i "SSL\|reuse\|ticket\|session"
-```
-
----
-
-### Notes
-- TTFB from PHP server itself should be under 2ms
-- TTFB including Nginx proxy overhead should be under 5ms
-- Remaining latency is network round-trip (unavoidable)
-- Workers restart automatically after `maxRequests` to prevent memory leaks
-- Systemd `Restart=always` ensures workers are always running
-- Windows is not supported (use WSL or Linux/macOS)
-- `$_FILES` tmp files are automatically cleaned up after each request
 
 ---
 
 ## Türkçe Versiyon
 
 ### Tanım
-> **Mini PHP Uygulama Sunucusu** – Kendi frameworkünüz için geliştirilmiş, uzun ömürlü ve hafif bir PHP sunucusudur. Uygulama bir kez boot edilir ve RAM'de kalarak yüksek performanslı istek yönetimi sağlar. Multi-worker ve event-loop mimarisi ile Laravel Octane veya RoadRunner'a minimalist bir alternatiftir.
+Düz PHP ile yazılmış küçük bir uygulama sunucusu. Uygulamanız her worker sürecinde bir kez kurulur, bellekte kalır ve çok sayıda isteğe cevap verir. nginx arkasında çalışmak için yapılmıştır.
+
+### Nasıl çalışır
+- İlk süreç dinleme soketini açar ve uygulamanızı hiç yüklemez. Worker'ları fork eden ikinci bir PHP süreci başlatır.
+- Bütün worker'lar aynı soketi bekler. Bir worker yalnız boşken bağlantı alır ve aynı anda tek istek çalıştırır. Böylece boşta worker varken hiçbir istek yavaş bir sayfanın arkasında beklemez.
+- İstemciyi bekleyen bağlantılar (yarım gelmiş istek, yavaş okuyan istemci) kenara alınır, worker'ı tutmaz.
+- Worker sayısı, aynı anda çalışan istek sayısıdır.
 
 ### Özellikler
-- Uzun ömürlü PHP uygulaması (bir kez boot)
-- Çoklu worker desteği ile paralel istekler
-- Event-loop mimarisi (stream_select, non-blocking)
-- Keep-alive bağlantı desteği
-- Otomatik superglobal doldurma ($_GET, $_POST, $_FILES, $_SERVER, $_REQUEST)
-- Dosya yükleme desteği (multipart/form-data)
-- JSON ve form-urlencoded body parse
-- Request sonrası reset mekanizması ile state sızıntısını önler
-- Yapılandırılabilir max request ile memory leak önlemi
-- Certbot ile otomatik SSL desteği (ACME challenge)
-- Systemd servisi ile daemon backend
-- Maksimum performans için Nginx upstream keepalive
+- Superglobal'ler PHP-FPM'deki gibi: `$_GET`, `$_POST`, `$_FILES`, `$_COOKIE`, `$_REQUEST`, `$_SERVER`
+- `multipart/form-data`, form ve JSON gövdeleri (JSON nesne ve dizileri `$_POST`'a yazılır), chunked gövdeler
+- Keep-alive, art arda gönderilen istekler (pipelining), `HEAD`, `Expect: 100-continue`
+- Header ve gövde sınırları, bozuk isteğe `400`
+- Worker'lar `maxRequests` sonrasında ve öldüklerinde yenilenir
+- Düzgün durma ve istek reddetmeden yeni koda geçme
+- Her istekten sonra superglobal'ler, session, cevap kodu, `header()` listesi ve yüklenen geçici dosyalar temizlenir; kalanı için `App::reset()` çağrılır
 
 ### Gereksinimler
-- PHP 8.x veya üstü
-- Linux / macOS (Windows tam desteklenmez, `pcntl_fork` nedeniyle)
-- Reverse proxy için Nginx
-- Domain ve DNS A/CNAME kaydı sunucuya yönlendirilmiş olmalı
+- PHP 8.2 veya üstü (CLI), `pcntl`, `posix` ve `sockets` eklentileriyle
+- Linux. Gereken fonksiyonlar macOS'ta da var ama sunucu orada denenmedi: `-d` ayarları worker'lara geçmez, `php.ini`'ye yazın. Windows'ta WSL kullanın.
+- Önünde nginx: TLS, statik dosyalar ve yavaş istemciler için
 
-### Kurulum
-```bash
-# Projeyi klonla
-git clone <repo-url> myapp
-cd myapp
+### Uygulama
+`App.php`, `App` sınıfını tanımlar:
 
-# Script'leri çalıştırılabilir yap
-chmod +x server.php install.sh
-
-# Server'ı manuel başlat (geliştirme)
-php server.php
-# veya özel parametrelerle:
-php server.php [port] [worker_sayisi] [maxIstek]
-# örnek: php server.php 8080 4 1000
+```php
+class App
+{
+    public function __construct() {}                                    // worker başına bir kez: framework'ü yükle, veritabanına bağlan
+    public function handle(object $req, bool $keepAlive): string {}     // durum satırı dahil HTTP cevabının tamamını döndürür
+    public function reset(): void {}                                    // her istekten sonra: o istekle ilgili her şeyi unut
+}
 ```
 
-### Parametreler
-| Parametre | Varsayılan | Açıklama |
-|-----------|------------|----------|
-| port | 8080 | Dinlenecek TCP portu |
-| workers | 4 | Worker process sayısı |
-| maxRequests | 1000 | Worker başına max istek (memory leak önlemi) |
+`$req` alanları: `method`, `uri` (query string'siz), `fullUri`, `headers` (adlar küçük harf), `query`, `body`, `contentType`.
 
-### Üretim Ortamı Kurulumu (Önerilen)
+- `header()`, `setcookie()` ve `http_response_code()` çağrılabilir ama gönderilmez. Header ve cookie'leri döndürdüğünüz metne yazın.
+- `Content-Length` gönderin. Yoksa bağlantı cevaptan sonra kapatılır.
+- Çıktı tamponu dışında `echo` edilenler log'a gider.
+- Statik özellikler ve global'ler bir sonraki isteğe kalır; o istek başkasınındır. `reset()` içinde temizleyin.
+- `handle()` içinden çıkan exception log'a yazılır, istemciye sade bir `500` gider. `exit()` veya fatal error sonrası worker yenilenir. `reset()` exception atarsa da yenilenir.
+- `WORKER_ID` worker'ın numarasıdır.
+
+### Başlatma
+```bash
+php server.php                      # 127.0.0.1:8080, 20 worker
+php server.php 8080 4 1000          # [port] [worker sayısı] [maxRequests]
+php server.php --listen=unix:/run/myapp/app.sock --workers=4
+php server.php --help
+```
+
+| Seçenek | Varsayılan | Açıklama |
+|---------|------------|----------|
+| `--port` | 8080 | 127.0.0.1 üzerindeki TCP portu, ilk parametreyle aynı |
+| `--workers` | 20 | Worker süreci sayısı, ikinci parametreyle aynı |
+| `--max-requests` | 1000 | Worker bu kadar istekten sonra yenilenir (hepsi aynı anda yenilenmesin diye %10'a kadar erken). 0: hiç. Üçüncü parametreyle aynı |
+| `--listen` | | Port yerine `host:port` veya `unix:/yol` |
+| `--socket-mode` | 0660 | Unix soketinin dosya izni. nginx'in yazma izni olmalı |
+| `--backlog` | 4096 | Boş worker bekleyebilecek bağlantı sayısı. Çekirdek bunu `net.core.somaxconn` ile sınırlar |
+| `--app` | App.php | `App` sınıfının dosyası. Varsayılan: bulunulan dizinde, yoksa `server.php`'nin yanında |
+| `--max-head` | 16K | İstek satırı ve header'ların toplam sınırı, aşılırsa `431` |
+| `--max-body` | 16M | İstek gövdesi sınırı, aşılırsa `413`. Gövde bellekte tutulur |
+| `--read-timeout` | 30 | Header'ların gelmesi ve gövdedeki duraklama için saniye, sonra `408` |
+| `--write-timeout` | 30 | İstemcinin cevabı okumaya ara verebileceği saniye |
+| `--keep-alive` | 5 | Boştaki bağlantının tutulacağı saniye. 0: her cevaptan sonra kapat |
+| `--stop-timeout` | 30 | Durma ve yenilemede çalışan isteğe tanınan saniye, sonra öldürülür |
+| `--trusted-proxies` | 127.0.0.0/8,::1,unix | Proxy header'larına inanılacak adresler, ağlar veya `unix` |
+
+`upload_max_filesize` ve `post_max_size` geçerli değildir, yerine `--max-body` geçerlidir. `max_file_uploads` ve `max_input_vars` geçerlidir.
+
+**Proxy arkasında:** güvenilen bir uçtan gelen istekte `REMOTE_ADDR` değeri `X-Real-IP`'den (yoksa `X-Forwarded-For`'un son değerinden), `HTTPS` ve `SERVER_PORT` ise `X-Forwarded-Proto`'dan alınır. Bu header yoksa istek düz `http` sayılır.
+
+**Kaç worker:** 4 çekirdekte, 64 bağlantıyla ölçüldü. Yalnız hesap yapan bir sayfa çekirdek başına 1-2 worker'dan sonra az kazanır (4 worker ile saniyede 72.000 istek, 6 ile 79.600, sonrasında artış yok). MySQL sorgusu yapan bir sayfa, veritabanı başka çekirdeklerdeyken, 4 worker ile 16.300'den 16 worker ile 35.000'e çıktı, 32 ile artmadı. Başka servisleri bekleyen sayfalar daha fazlasını ister: aynı anda bekleyen istek sayısı kadar. Her worker uygulamanın kendi kopyasını ve kendi veritabanı bağlantısını tutar.
+
+### Sinyaller ve log
+| İlk sürece sinyal | Etkisi |
+|--------|--------|
+| `SIGTERM`, `SIGINT` | Durma: çalışan istekler biter, sonra sunucu kapanır |
+| `SIGHUP`, `SIGUSR2` | Yenileme: yeni worker'lar başlar, hepsi hazır olunca eskiler işini bitirip kapanır |
+
+- Yenileme yeni bir PHP süreci başlatır; `opcache.validate_timestamps=0` ile de yeni kod kullanılır. Geçiş anında iki worker takımı birden bellektedir.
+- Yeni worker'lar başlamazsa (sözdizimi hatası, constructor'da exception) eskiler çalışmaya devam eder. Nedeni log'dadır.
+- Başlayamayan worker 1, 2, 4 ... 30 saniye arayla yeniden denenir.
+- Yenileme seçenekleri değiştirmez ve ilk süreci yenilemez. Seçenekler veya `src/Master.php` değiştiyse yeniden başlatın.
+- Log STDERR'e yazılır, systemd ile journal'a gider.
+
+### Üretim ortamı kurulumu
 ```bash
 bash install.sh
 ```
 
-### Servis Yönetimi
+Uygulama adı, worker sayısı, max istek, domain ve e-posta adresi sorar, sonra:
+1. eksikse PHP, nginx ve Certbot kurar
+2. dizini `.git` ve `*.pem` hariç `/var/www/<app>` altına kopyalar
+3. systemd servisini oluşturur ve başlatır
+4. nginx'i 80 portunda kurar, sertifikayı alır, TLS bölümünü ekler
 
+Tekrar çalıştırılabilir; var olan sertifika korunur.
+
+**Yeni sürüm yükleme:** yeni kodu `/var/www/<app>` altına kopyalayın, sonra
 ```bash
-# Başlat
-sudo systemctl start myapp
+sudo systemctl reload myapp
+```
+Symlink değiştirerek yüklüyorsanız yolu symlink üzerinden verin: `--app=/var/www/myapp/current/App.php`.
 
-# Durdur
-sudo systemctl stop myapp
+### Elle kurulum
+systemd birimi ve nginx ayarı İngilizce bölümdeki **Manual production setup** başlığındadır. Önemli noktalar:
 
-# Yeniden başlat
-sudo systemctl restart myapp
+- nginx upstream'ine `keepalive` yazmayın, `proxy_set_header Connection close;` kullanın: bir worker aynı anda tek bağlantıya bakar, yeni bağlantı her zaman boş worker'a gider.
+- `proxy_buffering` ve `proxy_request_buffering` açık kalsın (varsayılan): yavaş istemciyi worker değil nginx bekler.
+- `X-Real-IP`, `X-Forwarded-For` ve `X-Forwarded-Proto` header'larını gönderin.
+- `client_max_body_size`, `--max-body` ile aynı olsun.
+- Her istek yeni bağlantı açtığı için unix soketi TCP'den hızlıdır.
+- Bir sayfa PHP-FPM'dekinden farklı davranırsa önce iki `jit` ayarını kaldırıp deneyin.
 
-# Nginx yenile
-sudo systemctl reload nginx
+### Desteklenmeyenler
+- TLS, HTTP/2, WebSocket, statik dosya: bunlar nginx'in işi
+- Akış (streaming): cevap tek bir metindir ve bellekte tutulur
+- `move_uploaded_file()` ve `is_uploaded_file()`: PHP bu yüklemeleri tanımaz. `tmp_name` ile `rename()` veya `copy()` kullanın
+- İstek süre sınırı. Takılan bir sayfa, sunucu durdurulana veya yenilenene kadar worker'ını tutar
+- `exec()` ile başlatılan arka plan programları dinleme soketini devralır. TCP'de onlar bitene kadar port dolu kalır
 
-# İkisini birden yeniden başlat
-sudo systemctl restart myapp && sudo systemctl reload nginx
+### İlk sürümden geçiş
+- `0.0.0.0` yerine `127.0.0.1` dinlenir. Eski davranış için: `--listen=0.0.0.0:8080`.
+- `HTTPS` hep `on` idi. Artık nginx'in `X-Forwarded-Proto` göndermesi gerekir.
+- nginx upstream'inden `keepalive`'ı kaldırın, `Connection close` yazın.
+- Uygulama, hepsinden önce bir kez değil, her worker'ın içinde kurulur.
 
-# Durum
-sudo systemctl status myapp
+### Test ve hata ayıklama
+```bash
+php tests/run.php                   # bütün testler, yaklaşık 25 saniye, yalnız Linux
+php tests/run.php --filter=reload
 
-# Canlı log
+curl -i http://127.0.0.1:8080/
+curl -i --unix-socket /run/myapp/app.sock http://localhost/
 sudo journalctl -u myapp -f
 ```
-
-### Test ve Hata Ayıklama
-
-**Temel test (Nginx bypass):**
-```bash
-curl -w "\nTTFB: %{time_starttransfer}s | Total: %{time_total}s\n" http://localhost:8080/ -s -o /dev/null
-```
-
-**Detaylı zamanlama:**
-```bash
-curl -w "\ndns: %{time_namelookup}s | connect: %{time_connect}s | ssl: %{time_appconnect}s | ttfb: %{time_starttransfer}s | total: %{time_total}s\n" \
-  https://yourdomain.com/ -s -o /dev/null
-```
-
-**Worker CPU/RAM izleme:**
-```bash
-top -p $(pgrep -d',' php)
-```
-
-**Nginx upstream keepalive kontrolü:**
-```bash
-sudo tcpdump -i lo port 8080 -n 2>/dev/null | grep "Flags \[S\]"
-```
-
-### Notlar
-- PHP server TTFB 2ms altında olmalı
-- Nginx dahil TTFB 5ms altında olmalı
-- Kalan gecikme network round-trip (önlenemez)
-- Worker'lar `maxRequests` sonrası otomatik restart atar
-- Windows desteklenmez (WSL veya Linux/macOS kullanın)
-- `$_FILES` tmp dosyaları her request sonrası otomatik temizlenir
