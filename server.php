@@ -16,7 +16,7 @@ const OPTIONS = [
     'max-requests'    => ['1000', 'a worker is replaced after this many requests, 0 = never'],
     'listen'          => ['', 'host:port or unix:/path, instead of the port'],
     'socket-mode'     => ['0660', 'file mode of the unix socket'],
-    'backlog'         => ['511', 'connections that may wait for a free worker'],
+    'backlog'         => ['4096', 'connections that may wait for a free worker; the kernel caps it at somaxconn'],
     'app'             => ['', 'file with the App class, default App.php'],
     'max-head'        => ['16K', 'largest request line + headers, above it 431'],
     'max-body'        => ['16M', 'largest request body, above it 413'],
