@@ -72,7 +72,8 @@ After=network.target
 
 [Service]
 # validate_timestamps=0: files are not checked again, "systemctl reload $1" brings in new code.
-ExecStart=$3 -d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.validate_timestamps=0 $2/server.php --listen=unix:/run/$1/app.sock --app=$2/App.php --workers=$4 --max-requests=$5
+# jit: remove it if a page behaves differently than under PHP-FPM.
+ExecStart=$3 -d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.validate_timestamps=0 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M $2/server.php --listen=unix:/run/$1/app.sock --app=$2/App.php --workers=$4 --max-requests=$5
 ExecReload=/bin/kill -HUP \$MAINPID
 WorkingDirectory=$2
 RuntimeDirectory=$1
