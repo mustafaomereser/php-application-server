@@ -1,0 +1,611 @@
+<?php
+
+/**
+ * php tests/run.php [--server=/path/to/server.php] [--filter=text]
+ *
+ * Every test starts the server on a free port with tests/App.php and talks to it over real sockets.
+ */
+
+$options = getopt('', ['server:', 'filter:']);
+$server  = realpath($options['server'] ?? __DIR__ . '/../server.php');
+$filter  = $options['filter'] ?? '';
+$tests   = [];
+
+function test(string $name, callable $run): void
+{
+    global $tests;
+    $tests[$name] = $run;
+}
+
+function check(bool $ok, string $what, mixed $got = null): void
+{
+    if (!$ok) throw new Exception($what . (func_num_args() > 2 ? ', got ' . substr(var_export($got, true), 0, 300) : ''));
+}
+
+function same(mixed $expected, mixed $got, string $what): void
+{
+    check($expected === $got, "$what: expected " . substr(var_export($expected, true), 0, 200), $got);
+}
+
+final class Server
+{
+    public int $port;
+    public int $pid;
+    public string $dir;
+    private $process;
+    private static array $all = [];
+
+    public static function stopAll(): void
+    {
+        foreach (self::$all as $server) $server->stop();
+        self::$all = [];
+    }
+
+    public function __construct(int $workers = 2, int $maxRequests = 100000, array $extra = [], array $php = [])
+    {
+        global $server;
+        $probe      = stream_socket_server('tcp://127.0.0.1:0');
+        $this->port = (int) substr(strrchr(stream_socket_get_name($probe, false), ':'), 1);
+        fclose($probe);
+
+        $this->dir = sys_get_temp_dir() . '/server-test-' . getmypid() . '-' . $this->port;
+        mkdir($this->dir);
+        copy(__DIR__ . '/App.php', "$this->dir/App.php");
+        $this->version('one');
+
+        $this->start($workers, $maxRequests, $extra, $php);
+        self::$all[] = $this;
+        for ($i = 0; $i < 100; $i++) {
+            if ($socket = @stream_socket_client($this->address($extra), $errno, $error, 1)) {
+                fclose($socket);
+                if (is_file("$this->dir/boots") && count(file("$this->dir/boots")) >= 1) break;
+            }
+            usleep(50_000);
+        }
+        usleep(100_000);
+    }
+
+    private function address(array $extra): string
+    {
+        foreach ($extra as $option) if (str_starts_with($option, '--listen=unix:')) return 'unix://' . substr($option, 14);
+        return "tcp://127.0.0.1:$this->port";
+    }
+
+    private function start(int $workers, int $maxRequests, array $extra, array $php): void
+    {
+        global $server;
+        $log           = ['file', "$this->dir/log", 'a'];
+        $this->process = proc_open([PHP_BINARY, ...$php, $server, $this->port, $workers, $maxRequests, ...$extra], [['file', '/dev/null', 'r'], $log, $log], $pipes, $this->dir);
+        $this->pid     = proc_get_status($this->process)['pid'];
+    }
+
+    public function version(string $version): void
+    {
+        file_put_contents("$this->dir/version.php", "<?php return '$version';");
+    }
+
+    public function log(): string
+    {
+        return (string) file_get_contents("$this->dir/log");
+    }
+
+    public function running(): bool
+    {
+        return proc_get_status($this->process)['running'];
+    }
+
+    /** All processes below the server, itself included. */
+    public function processes(): array
+    {
+        $all = $new = [$this->pid];
+        while ($new) {
+            $children = [];
+            foreach ($new as $pid) $children = array_merge($children, preg_split('/\s+/', (string) @file_get_contents("/proc/$pid/task/$pid/children"), -1, PREG_SPLIT_NO_EMPTY));
+            $new = array_map('intval', $children);
+            $all = array_merge($all, $new);
+        }
+        return $all;
+    }
+
+    public function stop(): void
+    {
+        foreach ($this->processes() as $pid) @posix_kill($pid, SIGKILL);
+        proc_close($this->process);
+        foreach (glob("$this->dir/*") as $file) unlink($file);
+        rmdir($this->dir);
+    }
+
+    public function connect()
+    {
+        $socket = @stream_socket_client("tcp://127.0.0.1:$this->port", $errno, $error, 3);
+        check((bool) $socket, "connect failed: $error");
+        return $socket;
+    }
+
+    /** One request on its own connection. */
+    public function get(string $target, array $headers = [], string $method = 'GET', string $body = '', float $timeout = 3): object
+    {
+        $socket = $this->connect();
+        send($socket, $target, [...$headers, 'Connection: close'], $method, $body);
+        $response = receive($socket, $timeout, $method === 'HEAD');
+        fclose($socket);
+        return $response;
+    }
+
+    public function raw(string $data, float $timeout = 3): object
+    {
+        $socket = $this->connect();
+        fwrite($socket, $data);
+        return receive($socket, $timeout);
+    }
+}
+
+function send($socket, string $target, array $headers = [], string $method = 'GET', string $body = ''): void
+{
+    $lines = ["$method $target HTTP/1.1", 'Host: test', ...$headers];
+    if ($body !== '') $lines[] = 'Content-Length: ' . strlen($body);
+    fwrite($socket, implode("\r\n", $lines) . "\r\n\r\n" . $body);
+}
+
+/** Reads one response, by its Content-Length. status 0: none came. */
+function receive($socket, float $timeout = 3, bool $head = false): object
+{
+    static $rest = [];
+    $id   = get_resource_id($socket);
+    $data = $rest[$id] ?? '';
+    unset($rest[$id]);
+    $end   = microtime(true) + $timeout;
+    $total = null;
+    stream_set_blocking($socket, false);
+    while (true) {
+        if ($total === null && ($split = strpos($data, "\r\n\r\n")) !== false) {
+            $total = $split + 4 + (!$head && preg_match('/^content-length:\s*(\d+)/im', substr($data, 0, $split), $m) ? (int) $m[1] : 0);
+        }
+        if ($total !== null && strlen($data) >= $total) break;
+        $read = [$socket];
+        $none = null;
+        $left = $end - microtime(true);
+        if ($left <= 0 || !stream_select($read, $none, $none, (int) $left, (int) (fmod($left, 1) * 1e6))) break;
+        $chunk = fread($socket, 65536);
+        if ($chunk === '' || $chunk === false) break;
+        $data .= $chunk;
+    }
+    if ($total !== null && strlen($data) > $total) {
+        $rest[$id] = substr($data, $total);
+        $data      = substr($data, 0, $total);
+    }
+    [$head, $body] = explode("\r\n\r\n", $data, 2) + [1 => ''];
+    return (object) ['status' => (int) substr($head, 9, 3), 'head' => $head, 'body' => $body, 'json' => json_decode($body, true), 'complete' => $total !== null && strlen($data) === $total];
+}
+
+/** Runs $work in child processes. The returned function waits for them and gives their results. */
+function parallel(int $count, callable $work): Closure
+{
+    $pipes = [];
+    for ($i = 0; $i < $count; $i++) {
+        $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+        if (pcntl_fork() === 0) {
+            fclose($pair[0]);
+            try {
+                $result = $work($i);
+            } catch (Throwable $e) {
+                $result = $e->getMessage();
+            }
+            fwrite($pair[1], json_encode($result));
+            fclose($pair[1]);
+            posix_kill(getmypid(), SIGKILL); // no shutdown code of the parent
+        }
+        fclose($pair[1]);
+        $pipes[] = $pair[0];
+    }
+    return function () use ($pipes): array {
+        $results = array_map(fn($pipe) => json_decode(stream_get_contents($pipe), true), $pipes);
+        foreach ($pipes as $_) pcntl_wait($status);
+        return $results;
+    };
+}
+
+/** Sends requests for $seconds and returns [answered, failed, slowest in ms]. */
+function hammer(Server $server, string $target, float $seconds): array
+{
+    [$good, $bad, $slowest] = [0, 0, 0];
+    for ($end = microtime(true) + $seconds; ($start = microtime(true)) < $end;) {
+        try {
+            $response = $server->get($target);
+            $response->status === 200 && $response->complete ? $good++ : $bad++;
+        } catch (Throwable) {
+            $bad++;
+        }
+        $slowest = max($slowest, (microtime(true) - $start) * 1000);
+    }
+    return [$good, $bad, $slowest];
+}
+
+// ---------------------------------------------------------------- dispatch and processes
+
+test('1 an idle keep-alive connection uses no CPU', function () {
+    $server = new Server(1);
+    $socket = $server->connect();
+    send($socket, '/info');
+    same(200, receive($socket)->status, 'status');
+    $ticks  = function () use ($server) {
+        $sum = 0;
+        foreach ($server->processes() as $pid) {
+            $fields = explode(' ', substr(strrchr(file_get_contents("/proc/$pid/stat"), ')'), 2));
+            $sum   += $fields[11] + $fields[12];
+        }
+        return $sum;
+    };
+    $before = $ticks();
+    sleep(2);
+    $used = $ticks() - $before; // 1/100 s
+    check($used <= 4, 'CPU ticks used in 2 s', $used);
+});
+
+test('2 a worker that reaches maxRequests is replaced', function () {
+    $server = new Server(2, 5);
+    $pids   = [];
+    for ($i = 0; $i < 60; $i++) {
+        $response = $server->get('/info');
+        same(200, $response->status, "status of request $i");
+        $pids[$response->json['pid']] = true;
+    }
+    check(count($pids) >= 10, 'different workers', count($pids));
+});
+
+test('2 a worker that is killed is replaced', function () {
+    $server = new Server(1);
+    $pid    = $server->get('/info')->json['pid'];
+    posix_kill($pid, SIGKILL);
+    $response = $server->get('/info');
+    same(200, $response->status, 'status');
+    check($response->json['pid'] !== $pid, 'another worker answers');
+});
+
+test('3 a client that sends half a body blocks nobody', function () {
+    $server = new Server(1);
+    $slow   = $server->connect();
+    fwrite($slow, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n12345");
+    usleep(50_000);
+    $start = microtime(true);
+    same(200, $server->get('/info')->status, 'status of the other request');
+    check(microtime(true) - $start < 0.5, 'it is fast');
+    fwrite($slow, '67890');
+    same(md5('1234567890'), receive($slow)->json['md5'] ?? null, 'the slow body');
+});
+
+test('4 two requests in one packet get two answers', function () {
+    $server = new Server(1);
+    $socket = $server->connect();
+    fwrite($socket, "GET /echo?n=1 HTTP/1.1\r\nHost: x\r\n\r\nPOST /echo?n=2 HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhiGET /echo?n=3 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    foreach (['1', '2', '3'] as $n) same($n, receive($socket)->json['get']['n'] ?? null, 'answer');
+});
+
+test('5 a chunked body is read', function () {
+    $server = new Server(1);
+    $socket = $server->connect();
+    fwrite($socket, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\nTransfer-Encoding: chunked\r\n\r\n4\r\na[b]\r\n3;ext=1\r\n");
+    usleep(50_000);
+    fwrite($socket, "=xy\r\n0\r\nTrailer: 1\r\n\r\nGET /echo?after=1 HTTP/1.1\r\nHost: x\r\n\r\n");
+    same(['a' => ['b' => 'xy']], receive($socket)->json['post'] ?? null, '$_POST');
+    same('1', receive($socket)->json['get']['after'] ?? null, 'the request after it');
+});
+
+test('6 HEAD has no body', function () {
+    $server = new Server(1);
+    $socket = $server->connect();
+    fwrite($socket, "HEAD /big?kb=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    stream_set_timeout($socket, 3);
+    $data = stream_get_contents($socket);
+    check(str_contains($data, 'Content-Length: 1024'), 'Content-Length stays');
+    check(str_ends_with($data, "\r\n\r\n"), 'nothing after the headers');
+});
+
+function multipart(array $parts): string
+{
+    return implode('', array_map(fn($part) => "--XyZ\r\nContent-Disposition: form-data; $part[0]\r\n" . (isset($part[2]) ? "Content-Type: $part[2]\r\n" : '') . "\r\n$part[1]\r\n", $parts)) . "--XyZ--\r\n";
+}
+
+test('7 multipart keeps every byte of a file', function () {
+    $server = new Server(1);
+    foreach (["abc\n\n", "\r\n", "", "\r\n--Xy", "a--XyZb", random_bytes(200000) . "\r\n\r\n"] as $content) {
+        $json = $server->get('/echo', ['Content-Type: multipart/form-data; boundary=XyZ'], 'POST', multipart([['name="f"; filename="a.txt"', base64_encode($content), 'text/plain'], ['name="raw"; filename="b"', preg_replace('/[\x80-\xff]/', '.', $content), 'x/y']]))->json;
+        same(base64_encode($content), $json['files']['f']['tmp_name'] ?? null, 'encoded file');
+        same(preg_replace('/[\x80-\xff]/', '.', $content), $json['files']['raw']['tmp_name'] ?? null, 'raw file');
+        same(strlen($content), $json['files']['raw']['size'], 'size');
+    }
+    check(!array_filter(glob(sys_get_temp_dir() . '/php_upload_*'), fn($file) => filemtime($file) > time() - 2), 'temporary files are removed');
+});
+
+test('7 multipart names and $_FILES have the shape PHP gives them', function () {
+    $server = new Server(1);
+    $json   = $server->get('/echo', ['Content-Type: multipart/form-data; boundary=XyZ'], 'POST', multipart([
+        ['name="u[ad]"', 'x'], ['name="u[list][]"', '1'], ['name="u[list][]"', '2'], ['name="a.b"', 'dot'],
+        ['name="f[a][]"; filename="C:\\dir\\1.txt"', 'one', 'text/plain'], ['name="f[a][]"; filename="2.txt"', 'three'], ['name="none"; filename=""', ''],
+    ]))->json;
+    same(['u' => ['ad' => 'x', 'list' => ['1', '2']], 'a_b' => 'dot'], $json['post'] ?? null, '$_POST');
+    same([
+        'f'    => ['name' => ['a' => ['1.txt', '2.txt']], 'full_path' => ['a' => ['C:\\dir\\1.txt', '2.txt']], 'type' => ['a' => ['text/plain', '']], 'tmp_name' => ['a' => ['one', 'three']], 'error' => ['a' => [0, 0]], 'size' => ['a' => [3, 5]]],
+        'none' => ['name' => '', 'full_path' => '', 'type' => '', 'tmp_name' => '', 'error' => UPLOAD_ERR_NO_FILE, 'size' => 0],
+    ], $json['files'] ?? null, '$_FILES');
+});
+
+test('8 the workers end when the parent is killed', function () {
+    $server    = new Server(2);
+    $processes = $server->processes();
+    check(count($processes) >= 3, 'processes');
+    posix_kill($server->pid, SIGKILL);
+    usleep(1_500_000);
+    $left = array_filter(array_slice($processes, 1), fn($pid) => posix_kill($pid, 0));
+    foreach ($left as $pid) posix_kill($pid, SIGKILL);
+    same([], array_values($left), 'processes left');
+});
+
+test('9 a slow reader gets a large response whole and blocks nobody', function () {
+    $server = new Server(1);
+    $slow   = $server->connect();
+    send($slow, '/big?kb=16000', ['Connection: close']);
+    usleep(300_000);
+    $start = microtime(true);
+    same(200, $server->get('/info')->status, 'status of another request');
+    check(microtime(true) - $start < 0.5, 'it is fast');
+    $data = '';
+    while (!feof($slow) && ($chunk = fread($slow, 262144)) !== '') {
+        $data .= $chunk;
+        if (strlen($data) < 2_000_000) usleep(2000);
+    }
+    same(16000 * 1024, strlen(explode("\r\n\r\n", $data, 2)[1] ?? ''), 'body length');
+    same(md5(str_repeat('0123456789abcdef', 16000 * 64)), md5(explode("\r\n\r\n", $data, 2)[1]), 'body');
+});
+
+test('10 headers that arrive in pieces are all read', function () {
+    $server = new Server(1);
+    $socket = $server->connect();
+    foreach (["GET /echo HTTP/1.1\r\n", "Host: x\r\nX-Late: ye", "s\r\n\r", "\n"] as $piece) {
+        fwrite($socket, $piece);
+        usleep(30_000);
+    }
+    same('yes', receive($socket)->json['headers']['x-late'] ?? null, 'header');
+});
+
+// ---------------------------------------------------------------- HTTP
+
+test('11 too much is refused with 431 and 413', function () {
+    $server = new Server(1, 1000, ['--max-head=2K', '--max-body=10K']);
+    same(431, $server->raw("GET / HTTP/1.1\r\nHost: x\r\nX: " . str_repeat('a', 3000) . "\r\n\r\n")->status, 'headers');
+    same(431, $server->raw('GET /' . str_repeat('a', 3000))->status, 'endless request line');
+    same(413, $server->raw("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 10241\r\n\r\n")->status, 'Content-Length');
+    same(413, $server->get('/echo', [], 'POST', str_repeat('a', 2_000_000))->status, 'while the client is still sending');
+    same(413, $server->raw("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nffff\r\n")->status, 'chunked');
+    same(10240, $server->get('/echo', [], 'POST', str_repeat('a', 10240))->json['size'] ?? null, 'exactly the limit');
+});
+
+test('11 malformed and ambiguous requests get 400', function () {
+    $server = new Server(1);
+    foreach ([
+        'no HTTP at all'            => "hello\r\n\r\n",
+        'no version'                => "GET /\r\n\r\n",
+        'space before the colon'    => "GET / HTTP/1.1\r\nHost : x\r\n\r\n",
+        'folded header'             => "GET / HTTP/1.1\r\nHost: x\r\nA: b\r\n c\r\n\r\n",
+        'bare line feed'            => "GET / HTTP/1.1\r\nHost: x\nA: b\r\n\r\n",
+        'bare carriage return'      => "GET / HTTP/1.1\r\nHost: x\r\nA: b\rC: d\r\n\r\n",
+        'no Host'                   => "GET / HTTP/1.1\r\nA: b\r\n\r\n",
+        'length and chunked'        => "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        'two lengths'               => "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n123456",
+        'negative length'           => "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n",
+        'length with a sign'        => "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +5\r\n\r\n12345",
+        'bad chunk size'            => "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0x5\r\n12345\r\n0\r\n\r\n",
+        'chunk longer than its size' => "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n12345\r\n0\r\n\r\n",
+    ] as $what => $raw) same(400, $server->raw($raw, 1.5)->status, $what);
+    same(501, $server->raw("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", 1.5)->status, 'other encodings');
+    same(200, $server->get('/info')->status, 'the server still works');
+});
+
+test('11 half a request is answered with 408', function () {
+    $server = new Server(1, 1000, ['--read-timeout=1']);
+    same(408, $server->raw("GET / HTTP/1.1\r\nHost: x\r\n", 4)->status, 'status');
+});
+
+test('Expect: 100-continue is answered', function () {
+    $server = new Server(1);
+    $socket = $server->connect();
+    fwrite($socket, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n");
+    same(100, receive($socket)->status, 'first answer');
+    fwrite($socket, 'ok');
+    same(2, receive($socket)->json['size'] ?? null, 'body size');
+});
+
+test('12 the application is constructed in the worker', function () {
+    $server = new Server(2);
+    $info   = $server->get('/info')->json;
+    same($info['pid'], $info['bornIn'], 'pid of the constructor');
+});
+
+test('13 $_COOKIE is filled like PHP does it', function () {
+    $server = new Server(1);
+    same(['a' => 'b c+d', 'e' => '', 'n' => ['x' => '1', 0 => '2']], $server->get('/echo', ['Cookie: a=b%20c+d; n[x]=1; n[]=2; a=second; e='])->json['cookie'] ?? null, '$_COOKIE');
+});
+
+test('13 scheme and client address come from a trusted proxy only', function () {
+    $headers = ['X-Real-IP: 203.0.113.9', 'X-Forwarded-Proto: https'];
+
+    $server = new Server(1);
+    $plain  = $server->get('/echo')->json['server'];
+    check(!isset($plain['HTTPS']), 'no HTTPS without a proxy');
+    same([(string) $server->port, '127.0.0.1'], [$plain['SERVER_PORT'], $plain['REMOTE_ADDR']], 'port and address without a proxy');
+    $proxied = $server->get('/echo', $headers)->json['server'];
+    same(['on', '443', '203.0.113.9'], [$proxied['HTTPS'] ?? null, $proxied['SERVER_PORT'], $proxied['REMOTE_ADDR']], 'behind a proxy');
+    same('198.51.100.7', $server->get('/echo', ['X-Forwarded-For: 1.2.3.4, 198.51.100.7'])->json['server']['REMOTE_ADDR'], 'X-Forwarded-For');
+    same('127.0.0.1', $server->get('/echo', ['X_Real_IP: 1.2.3.4'])->json['server']['HTTP_X_REAL_IP'] ?? '127.0.0.1', 'underscore header');
+
+    $server = new Server(1, 1000, ['--trusted-proxies=10.0.0.0/8']);
+    $server = $server->get('/echo', $headers)->json['server'];
+    same([false, '127.0.0.1'], [isset($server['HTTPS']), $server['REMOTE_ADDR']], 'untrusted peer');
+});
+
+test('13 the server listens on 127.0.0.1 only', function () {
+    $server = new Server(1);
+    $own    = preg_match('/src (\S+)/', (string) shell_exec('ip route get 192.0.2.1 2>/dev/null'), $m) ? $m[1] : null;
+    check($own !== null, 'this machine has another address to try');
+    check(!@stream_socket_client("tcp://$own:$server->port", $errno, $error, 1), "not reachable on $own");
+});
+
+test('14 nothing of a request is left for the next one', function () {
+    $server = new Server(1);
+    foreach (['ayse', 'mehmet'] as $who) {
+        [$before, $name] = $server->get("/state?who=$who")->json;
+        same(200, $before[0] ?: 200, 'http_response_code() before');
+        same([[], '', false], array_slice($before, 1), 'headers, session id, headers_sent() before');
+        same($who, $name, 'session');
+    }
+    same(['kept', 'abc123'], array_slice($server->get('/state?who=kept', ['Cookie: PHPSESSID=abc123'])->json, 1), 'session by cookie');
+    same(['kept', 'abc123'], array_slice($server->get('/state?who=other', ['Cookie: PHPSESSID=abc123'])->json, 1), 'the same session again');
+    check($server->get('/state?who=new')->json[2] !== 'abc123', 'a visitor without a cookie gets a new session');
+});
+
+test('15 an exception is logged and not shown', function () {
+    $server   = new Server(1);
+    $response = $server->get('/throw');
+    same(500, $response->status, 'status');
+    check(!str_contains($response->body, 'secret'), 'message is not sent', $response->body);
+    check(str_contains($server->log(), 'secret password'), 'message is in the log');
+});
+
+test('exit() in the application gives a 500 and a new worker', function () {
+    $server = new Server(1);
+    same(500, $server->get('/exit')->status, 'status');
+    same(200, $server->get('/info')->status, 'next request');
+});
+
+test('unix socket', function () {
+    $path   = sys_get_temp_dir() . '/server-test-' . getmypid() . '.sock';
+    $server = new Server(1, 1000, ["--listen=unix:$path"]);
+    $socket = @stream_socket_client("unix://$path", $errno, $error, 1);
+    check((bool) $socket, 'connect');
+    send($socket, '/echo', ['X-Real-IP: 203.0.113.9', 'X-Forwarded-Proto: https']);
+    $json = receive($socket)->json;
+    same(['203.0.113.9', 'on'], [$json['server']['REMOTE_ADDR'], $json['server']['HTTPS']], 'address and scheme');
+    posix_kill($server->pid, SIGTERM);
+    for ($i = 0; $i < 30 && $server->running(); $i++) usleep(100_000);
+    check(!file_exists($path), 'the socket file is removed');
+});
+
+// ---------------------------------------------------------------- dispatch, signals, reload
+
+test('fast requests stay fast next to slow ones', function () {
+    $server = new Server(4);
+    $slow   = parallel(2, fn() => hammer($server, '/sleep?ms=300', 3));
+    usleep(200_000);
+    $times = [];
+    for ($i = 0; $i < 400; $i++) {
+        $start = microtime(true);
+        same(200, $server->get('/info')->status, 'status');
+        $times[] = (microtime(true) - $start) * 1000;
+        usleep(2000);
+    }
+    foreach ($slow() as [$good, $bad]) same([true, 0], [$good > 0, $bad], 'slow requests');
+    sort($times);
+    check($times[395] < 50, 'p99 in ms', $times[395]);
+});
+
+test('an open keep-alive connection does not hold a worker', function () {
+    $server = new Server(1);
+    $socket = $server->connect();
+    send($socket, '/info');
+    $response = receive($socket);
+    check(str_contains($response->head, 'Connection: keep-alive'), 'keep-alive');
+    $start = microtime(true);
+    same(200, $server->get('/info')->status, 'status');
+    check(microtime(true) - $start < 0.5, 'other clients do not wait for it', microtime(true) - $start);
+});
+
+test('16 SIGTERM lets the running request finish', function () {
+    $server = new Server(2);
+    $socket = $server->connect();
+    send($socket, '/sleep?ms=800');
+    usleep(200_000);
+    posix_kill($server->pid, SIGTERM);
+    same('slept', receive($socket)->body, 'the running request');
+    for ($i = 0; $i < 20 && $server->running(); $i++) usleep(100_000);
+    check(!$server->running(), 'the server has ended');
+    check(!@stream_socket_client("tcp://127.0.0.1:$server->port", $errno, $error, 1), 'the port is closed');
+});
+
+test('16 SIGHUP under load: new code, no failed request', function () {
+    $server = new Server(3, 200, [], ['-d', 'opcache.enable=1', '-d', 'opcache.enable_cli=1', '-d', 'opcache.validate_timestamps=0']);
+    same('one', $server->get('/info')->json['version'] ?? null, 'version before');
+    $load = parallel(4, fn($i) => hammer($server, $i ? '/info' : '/sleep?ms=100', 3.5));
+    foreach (['two', 'three', 'four'] as $version) {
+        usleep(700_000);
+        $server->version($version);
+        check(posix_kill($server->pid, SIGHUP), 'signal');
+    }
+    $results = $load();
+    same(0, array_sum(array_column($results, 1)), 'failed of ' . array_sum(array_column($results, 0)) . ' requests');
+    same('four', $server->get('/info')->json['version'], 'version after');
+    same(0, substr_count($server->log(), 'died'), 'dead workers');
+});
+
+test('16 a reload to broken code keeps the old workers', function () {
+    $server = new Server(2);
+    touch("$server->dir/broken");
+    posix_kill($server->pid, SIGHUP);
+    usleep(700_000);
+    same(200, $server->get('/info')->status, 'status');
+    unlink("$server->dir/broken");
+    $server->version('fixed');
+    posix_kill($server->pid, SIGHUP);
+    usleep(700_000);
+    same('fixed', $server->get('/info')->json['version'], 'the next reload');
+});
+
+test('16 a worker that cannot start is not forked in a tight loop', function () {
+    $server = new Server(1);
+    touch("$server->dir/broken");
+    $boots = count(file("$server->dir/boots"));
+    @posix_kill($server->get('/info')->json['pid'], SIGKILL);
+    sleep(2);
+    $tries = count(file("$server->dir/boots")) - $boots;
+    check($tries >= 1 && $tries <= 3, 'tries in 2 s', $tries);
+    unlink("$server->dir/broken");
+    same(200, $server->get('/info', timeout: 5)->status, 'it recovers');
+});
+
+test('no memory growth over many requests', function () {
+    $server = new Server(1);
+    $round  = function (int $count) use ($server) {
+        $socket = null;
+        for ($i = 0; $i < $count; $i++) {
+            if (!$socket) $socket = $server->connect();
+            send($socket, $i % 10 ? "/echo?i=$i" : "/state?who=$i", ['Cookie: PHPSESSID=memory', "X-$i: 1"]);
+            $response = receive($socket);
+            check($response->complete, "request $i");
+            if (!str_contains($response->head, 'keep-alive')) $socket = null;
+        }
+        return $server->get('/info')->json['memory'];
+    };
+    $first  = $round(1000);
+    $growth = $round(10000) - $first;
+    check($growth < 20000, 'bytes after 10000 more requests', $growth);
+});
+
+// ----------------------------------------------------------------
+
+$failed = 0;
+foreach ($tests as $name => $run) {
+    if ($filter !== '' && !str_contains($name, $filter)) continue;
+    $start = microtime(true);
+    try {
+        $run();
+        $result = 'ok    ';
+        $why    = '';
+    } catch (Throwable $e) {
+        $result = 'FAILED';
+        $why    = "\n         " . $e->getMessage();
+        $failed++;
+    }
+    Server::stopAll();
+    printf("%s  %s (%.1f s)%s\n", $result, $name, microtime(true) - $start, $why);
+}
+echo $failed ? "$failed failed\n" : "all ok\n";
+exit($failed ? 1 : 0);

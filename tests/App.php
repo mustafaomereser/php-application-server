@@ -1,0 +1,65 @@
+<?php
+
+/** Application used by tests/run.php. It runs in a temporary directory, next to the files the tests change. */
+class App
+{
+    private int $bornIn;
+    private string $version;
+    private int $calls = 0;
+
+    public function __construct()
+    {
+        echo "booted\n";
+        file_put_contents('boots', getmypid() . "\n", FILE_APPEND);
+        if (is_file('broken')) throw new Exception('broken on purpose');
+        $this->bornIn  = getmypid();
+        $this->version = require 'version.php';
+    }
+
+    public function handle(object $req, bool $keepAlive): string
+    {
+        $this->calls++;
+        switch ($req->uri) {
+            case '/sleep':
+                for ($end = microtime(true) + $req->query['ms'] / 1000; ($left = $end - microtime(true)) > 0;) usleep((int) ($left * 1e6));
+                return $this->answer('slept', $keepAlive);
+            case '/info':
+                return $this->answer(json_encode(['pid' => getmypid(), 'bornIn' => $this->bornIn, 'version' => $this->version, 'memory' => memory_get_usage()]), $keepAlive);
+            case '/echo':
+                $files = $_FILES;
+                array_walk_recursive($files, function (&$value, $key) { if (is_string($value) && str_contains($value, 'php_upload_')) $value = file_get_contents($value); });
+                return $this->answer(json_encode([
+                    'method' => $req->method, 'get' => $_GET, 'post' => $_POST, 'files' => $files, 'cookie' => $_COOKIE,
+                    'server' => $_SERVER, 'headers' => $req->headers, 'size' => strlen($req->body), 'md5' => md5($req->body),
+                ], JSON_THROW_ON_ERROR), $keepAlive);
+            case '/big':
+                return $this->answer(str_repeat('0123456789abcdef', $req->query['kb'] * 64), $keepAlive);
+            case '/state':
+                // What a page may do in PHP: all of it has to be gone in the next request.
+                $before = [http_response_code(), headers_list(), session_id(), headers_sent()];
+                echo 'stray output';
+                header('X-Private: 1');
+                http_response_code(404);
+                ini_set('session.save_path', getcwd());
+                ini_set('session.cache_limiter', '');
+                session_start(['use_cookies' => 1, 'use_strict_mode' => 0]);
+                $_SESSION['who'] ??= $req->query['who'] ?? 'nobody';
+                return $this->answer(json_encode([$before, $_SESSION['who'], session_id()]), $keepAlive);
+            case '/throw':
+                ob_start();
+                throw new Exception('secret password');
+            case '/exit':
+                exit;
+        }
+        return $this->answer('404', $keepAlive, 404);
+    }
+
+    private function answer(string $body, bool $keepAlive, int $status = 200): string
+    {
+        return "HTTP/1.1 $status X\r\nContent-Type: text/plain\r\nConnection: " . ($keepAlive ? 'keep-alive' : 'close') . "\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body";
+    }
+
+    public function reset(): void
+    {
+    }
+}
