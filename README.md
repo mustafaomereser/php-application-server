@@ -9,7 +9,7 @@ A small application server in plain PHP. Your application is constructed once pe
 - The first process opens the listening socket and never loads your application. It starts a second PHP process that forks the workers.
 - All workers wait on the same socket. A worker takes a connection only when it is free and runs one request at a time, so a request does not wait behind a slow page while another worker has nothing to do.
 - Connections that wait for the client (half a request, a slow reader) are set aside and do not hold a worker.
-- The number of workers is the number of requests that run at the same time.
+- The number of workers is the number of requests that run at the same time. With `max-workers` it grows while all of them wait for a database or another service, and shrinks again.
 
 ### Features
 - Superglobals like under PHP-FPM: `$_GET`, `$_POST`, `$_FILES`, `$_COOKIE`, `$_REQUEST`, `$_SERVER`
@@ -95,10 +95,11 @@ php server.php --help
 |--------|---------|-------------|
 | `--port` | 8080 | TCP port on 127.0.0.1, same as the first argument |
 | `--workers` | 20 | Worker processes, same as the second argument |
+| `--max-workers` | 0 | Start more workers, up to this many, while all of them wait. 0: the number stays the same |
 | `--max-requests` | 1000 | A worker is replaced after this many requests (up to 10 % earlier, so that not all go at once). 0: never. Same as the third argument |
 | `--listen` | | `host:port` or `unix:/path`, instead of the port |
 | `--socket-mode` | 0660 | File mode of the unix socket. nginx needs write access |
-| `--backlog` | 4096 | Connections that may wait for a free worker. The kernel caps it at `net.core.somaxconn` |
+| `--backlog` | 16384 | Connections that may wait for a free worker. The kernel caps it at `net.core.somaxconn` |
 | `--dir` | | Working directory of the application |
 | `--app` | App.php | File with the `App` class. Default: in the working directory, else next to `server.php` |
 | `--pid-file` | | The id of the first process is written here, for the signals below |
@@ -115,6 +116,15 @@ php server.php --help
 **Behind a proxy:** for a trusted peer `REMOTE_ADDR` comes from `X-Real-IP` (else from the last entry of `X-Forwarded-For`), and `HTTPS` and `SERVER_PORT` from `X-Forwarded-Proto`. Without that header the request counts as plain `http`.
 
 **How many workers:** measured on 4 cores with 64 connections. A page that only computes gains little above 1 to 2 workers per core (72,000 requests/s with 4 workers, 79,600 with 6, no more after that). A page with a MySQL query, the database running on other cores, went from 16,300 requests/s with 4 workers to 35,000 with 16, and not higher with 32. Pages that wait for other services need more, about as many as are waiting at the same time. Every worker holds its own copy of the application and its own database connection.
+
+**Slow pages, `max-workers`:** when connections wait although most workers only wait themselves, half as many again are started, within about a tenth of a second and until `max-workers` is reached. When the workers compute, the CPU is the limit and none are added. After 10 seconds without waiting connections they leave again, a few per second. Measured with a page that waits 100 ms and 1,000 clients: 624 requests/s with 64 workers, 4,990 with `max-workers` 512, for 680 MB instead of 108. Writing to MySQL on one core went from 1,435 to 2,500 requests/s with 4 workers and `max-workers` 32. Your database has to allow that many connections (`max_connections`, 151 in MySQL by default); keep `max-workers` below it, and remember that a reload has two sets for a moment.
+
+**Thousands of connections at once:** they wait in a queue of the kernel, which allows 4096 on most systems. Above that nginx answers `502`. `install.sh` raises it; by hand:
+```bash
+echo "net.core.somaxconn = 16384" | sudo tee /etc/sysctl.d/60-php-application-server.conf
+sudo sysctl --system && sudo systemctl restart myapp
+```
+nginx needs room as well: `worker_connections 32768;` in `events` and `worker_rlimit_nofile 65536;`. With 10,000 clients of a page with a MySQL query, 211,000 failed answers in 5 seconds became none.
 
 ### Signals and logs
 | Signal to the first process | Effect |
@@ -219,7 +229,7 @@ Leave `proxy_buffering` and `proxy_request_buffering` on, which is the default: 
 
 ### Tests and debugging
 ```bash
-php tests/run.php                   # all tests, about 25 seconds, Linux only
+php tests/run.php                   # all tests, about 45 seconds, Linux only
 php tests/run.php --filter=reload
 
 curl -i http://127.0.0.1:8080/
@@ -238,7 +248,7 @@ Düz PHP ile yazılmış küçük bir uygulama sunucusu. Uygulamanız her worker
 - İlk süreç dinleme soketini açar ve uygulamanızı hiç yüklemez. Worker'ları fork eden ikinci bir PHP süreci başlatır.
 - Bütün worker'lar aynı soketi bekler. Bir worker yalnız boşken bağlantı alır ve aynı anda tek istek çalıştırır. Böylece boşta worker varken hiçbir istek yavaş bir sayfanın arkasında beklemez.
 - İstemciyi bekleyen bağlantılar (yarım gelmiş istek, yavaş okuyan istemci) kenara alınır, worker'ı tutmaz.
-- Worker sayısı, aynı anda çalışan istek sayısıdır.
+- Worker sayısı, aynı anda çalışan istek sayısıdır. `max-workers` verilirse, hepsi veritabanını veya başka bir servisi beklerken bu sayı artar, sonra geri iner.
 
 ### Özellikler
 - Superglobal'ler PHP-FPM'deki gibi: `$_GET`, `$_POST`, `$_FILES`, `$_COOKIE`, `$_REQUEST`, `$_SERVER`
@@ -324,10 +334,11 @@ php server.php --help
 |---------|------------|----------|
 | `--port` | 8080 | 127.0.0.1 üzerindeki TCP portu, ilk parametreyle aynı |
 | `--workers` | 20 | Worker süreci sayısı, ikinci parametreyle aynı |
+| `--max-workers` | 0 | Worker'ların hepsi beklerken bu sayıya kadar yenileri açılır. 0: sayı değişmez |
 | `--max-requests` | 1000 | Worker bu kadar istekten sonra yenilenir (hepsi aynı anda yenilenmesin diye %10'a kadar erken). 0: hiç. Üçüncü parametreyle aynı |
 | `--listen` | | Port yerine `host:port` veya `unix:/yol` |
 | `--socket-mode` | 0660 | Unix soketinin dosya izni. nginx'in yazma izni olmalı |
-| `--backlog` | 4096 | Boş worker bekleyebilecek bağlantı sayısı. Çekirdek bunu `net.core.somaxconn` ile sınırlar |
+| `--backlog` | 16384 | Boş worker bekleyebilecek bağlantı sayısı. Çekirdek bunu `net.core.somaxconn` ile sınırlar |
 | `--dir` | | Uygulamanın çalışma dizini |
 | `--app` | App.php | `App` sınıfının dosyası. Varsayılan: çalışma dizininde, yoksa `server.php`'nin yanında |
 | `--pid-file` | | İlk sürecin numarası buraya yazılır, aşağıdaki sinyaller için |
@@ -344,6 +355,15 @@ php server.php --help
 **Proxy arkasında:** güvenilen bir uçtan gelen istekte `REMOTE_ADDR` değeri `X-Real-IP`'den (yoksa `X-Forwarded-For`'un son değerinden), `HTTPS` ve `SERVER_PORT` ise `X-Forwarded-Proto`'dan alınır. Bu header yoksa istek düz `http` sayılır.
 
 **Kaç worker:** 4 çekirdekte, 64 bağlantıyla ölçüldü. Yalnız hesap yapan bir sayfa çekirdek başına 1-2 worker'dan sonra az kazanır (4 worker ile saniyede 72.000 istek, 6 ile 79.600, sonrasında artış yok). MySQL sorgusu yapan bir sayfa, veritabanı başka çekirdeklerdeyken, 4 worker ile 16.300'den 16 worker ile 35.000'e çıktı, 32 ile artmadı. Başka servisleri bekleyen sayfalar daha fazlasını ister: aynı anda bekleyen istek sayısı kadar. Her worker uygulamanın kendi kopyasını ve kendi veritabanı bağlantısını tutar.
+
+**Yavaş sayfalar, `max-workers`:** worker'ların çoğu yalnız beklediği halde bağlantılar kuyrukta kalıyorsa, saniyenin onda biri kadar sürede mevcut sayının yarısı kadar yeni worker açılır; bu, `max-workers`'a kadar sürer. Worker'lar hesap yapıyorsa sınır CPU'dur, yenisi açılmaz. 10 saniye boyunca bekleyen bağlantı olmazsa saniyede birkaç tanesi kapanır. 100 ms bekleyen bir sayfa ve 1.000 istemciyle ölçüldü: 64 worker ile saniyede 624 istek, `max-workers` 512 ile 4.990; bellek 108 MB yerine 680 MB. Tek çekirdekte MySQL'e yazma, 4 worker ve `max-workers` 32 ile 1.435'ten 2.500'e çıktı. Veritabanı bu kadar bağlantıya izin vermelidir (`max_connections`, MySQL'de varsayılan 151); `max-workers` bunun altında kalsın. Yenileme anında kısa süre iki takım birden çalışır.
+
+**Aynı anda binlerce bağlantı:** çekirdeğin kuyruğunda beklerler, çoğu sistemde sınır 4096'dır. Üstünde nginx `502` döner. `install.sh` bunu yükseltir; elle:
+```bash
+echo "net.core.somaxconn = 16384" | sudo tee /etc/sysctl.d/60-php-application-server.conf
+sudo sysctl --system && sudo systemctl restart myapp
+```
+nginx'te de yer gerekir: `events` içinde `worker_connections 32768;` ve `worker_rlimit_nofile 65536;`. MySQL sorgusu yapan bir sayfada 10.000 istemciyle 5 saniyede 211.000 hatalı cevap sıfıra indi.
 
 ### Sinyaller ve log
 | İlk sürece sinyal | Etkisi |
@@ -401,7 +421,7 @@ systemd birimi ve nginx ayarı İngilizce bölümdeki **Manual production setup*
 
 ### Test ve hata ayıklama
 ```bash
-php tests/run.php                   # bütün testler, yaklaşık 25 saniye, yalnız Linux
+php tests/run.php                   # bütün testler, yaklaşık 45 saniye, yalnız Linux
 php tests/run.php --filter=reload
 
 curl -i http://127.0.0.1:8080/

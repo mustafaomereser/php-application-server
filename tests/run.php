@@ -538,6 +538,38 @@ test('fast requests stay fast next to slow ones', function () {
     check($times[395] < 50, 'p99 in ms', $times[395]);
 });
 
+test('workers that wait are joined by more, and let go again', function () {
+    $server  = new Server(2, extra: ['--max-workers=6']);
+    $before  = count($server->processes());
+    $started = microtime(true);
+    $results = parallel(18, fn() => $server->get('/sleep?ms=500')->status)();
+    $took    = microtime(true) - $started;
+    same(array_fill(0, 18, 200), $results, 'answers');
+    check($took < 3, 'two workers alone need 4.5 s', $took);
+    same($before + 4, count($server->processes()), 'processes, never above max-workers');
+
+    // They leave after a quiet time, and the server goes on.
+    for ($i = 0; $i < 200 && count($server->processes()) > $before; $i++) usleep(100_000);
+    same($before, count($server->processes()), 'processes afterwards');
+    check(!str_contains($server->log(), 'died'), 'nobody died', $server->log());
+    same(200, $server->get('/info')->status, 'an answer afterwards');
+
+    // The ones that came later end with the parent too.
+    parallel(18, fn() => $server->get('/sleep?ms=300')->status)();
+    $all = $server->processes();
+    check(count($all) > $before, 'they come again');
+    posix_kill($server->pid, SIGKILL);
+    for ($i = 0; $i < 50 && ($left = array_filter($all, fn($pid) => is_dir("/proc/$pid") && !str_contains((string) @file_get_contents("/proc/$pid/stat"), ') Z '))); $i++) usleep(100_000);
+    same([], array_values($left), 'processes left');
+});
+
+test('workers that compute are not joined by more', function () {
+    $server = new Server((int) shell_exec('nproc') + 2, extra: ['--max-workers=60']);
+    $before = count($server->processes());
+    parallel(40, function () use ($server) { for ($i = 0; $i < 5; $i++) $server->get('/burn?ms=100'); })();
+    same($before, count($server->processes()), 'processes');
+});
+
 test('an open keep-alive connection does not hold a worker', function () {
     $server = new Server(1);
     $socket = $server->connect();

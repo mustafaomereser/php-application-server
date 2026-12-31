@@ -14,10 +14,11 @@ const OPTIONS = [
     // name           => [default, help]
     'port'            => ['8080', 'TCP port on 127.0.0.1'],
     'workers'         => ['20', 'number of worker processes = requests served at the same time'],
+    'max-workers'     => ['0', 'start more workers, up to this many, while all of them wait for something; 0 = never'],
     'max-requests'    => ['1000', 'a worker is replaced after this many requests, 0 = never'],
     'listen'          => ['', 'host:port or unix:/path, instead of the port'],
     'socket-mode'     => ['0660', 'file mode of the unix socket'],
-    'backlog'         => ['4096', 'connections that may wait for a free worker; the kernel caps it at somaxconn'],
+    'backlog'         => ['16384', 'connections that may wait for a free worker; the kernel caps it at somaxconn'],
     'dir'             => ['', 'working directory of the application, default: where server.json is, else the current one'],
     'app'             => ['', 'file with the App class, default App.php'],
     'pid-file'        => ['', 'write the process id here'],
@@ -132,11 +133,13 @@ function read_options(array $args): array
         if (!preg_match('/^(\d+)([KMG]?)$/i', $options[$name], $m)) usage_error("--$name wants a size like 512K or 16M");
         $options[$name] = $m[1] * ['' => 1, 'K' => 1 << 10, 'M' => 1 << 20, 'G' => 1 << 30][strtoupper($m[2])];
     }
-    foreach (['port', 'workers', 'max-requests', 'backlog', 'read-timeout', 'write-timeout', 'keep-alive', 'stop-timeout'] as $name) {
+    foreach (['port', 'workers', 'max-workers', 'max-requests', 'backlog', 'read-timeout', 'write-timeout', 'keep-alive', 'stop-timeout'] as $name) {
         if (!ctype_digit($options[$name])) usage_error("--$name wants a number");
         $options[$name] = (int) $options[$name];
     }
     if ($options['workers'] < 1) usage_error('--workers wants at least 1');
+    if ($options['max-workers'] > 1000) usage_error('--max-workers wants at most 1000');
+    $options['max-workers'] = max($options['workers'], $options['max-workers']);
     if (!preg_match('/^[0-7]{3,4}$/', $options['socket-mode'])) usage_error('--socket-mode wants an octal mode like 0660');
 
     if ($options['listen'] === '') $options['listen'] = '127.0.0.1:' . $options['port'];

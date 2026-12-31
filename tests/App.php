@@ -23,6 +23,9 @@ class App
             case '/sleep':
                 for ($end = microtime(true) + $req->query['ms'] / 1000; ($left = $end - microtime(true)) > 0;) usleep((int) ($left * 1e6));
                 return $this->answer('slept', $keepAlive);
+            case '/burn':
+                for ($end = microtime(true) + $req->query['ms'] / 1000; microtime(true) < $end;) md5('x');
+                return $this->answer('burned', $keepAlive);
             case '/info':
                 return $this->answer(json_encode(['pid' => getmypid(), 'bornIn' => $this->bornIn, 'version' => $this->version, 'memory' => memory_get_usage(), 'limit' => ini_get('memory_limit'), 'dir' => getcwd()]), $keepAlive);
             case '/echo':

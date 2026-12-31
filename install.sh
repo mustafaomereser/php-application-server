@@ -64,7 +64,7 @@ server {
 EOL
 }
 
-service_unit() { # service_unit APP_NAME APP_DIR PHP_BIN WORKERS MAX_REQUESTS
+service_unit() { # service_unit APP_NAME APP_DIR PHP_BIN WORKERS MAX_REQUESTS MAX_WORKERS
     cat <<EOL
 [Unit]
 Description=PHP application server ($1)
@@ -73,7 +73,7 @@ After=network.target
 [Service]
 # validate_timestamps=0: files are not checked again, "systemctl reload $1" brings in new code.
 # jit: remove it if a page behaves differently than under PHP-FPM.
-ExecStart=$3 -d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.validate_timestamps=0 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M $2/server.php --listen=unix:/run/$1/app.sock --app=$2/App.php --workers=$4 --max-requests=$5
+ExecStart=$3 -d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.validate_timestamps=0 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M $2/server.php --listen=unix:/run/$1/app.sock --app=$2/App.php --workers=$4 --max-workers=$6 --max-requests=$5
 ExecReload=/bin/kill -HUP \$MAINPID
 WorkingDirectory=$2
 RuntimeDirectory=$1
@@ -98,6 +98,7 @@ install_site() { # install_site [CERT_DIR]
 
 APP_NAME=$(ask "App name" myphpapp)
 WORKERS=$(ask "Number of workers" 4)
+MAX_WORKERS=$(ask "Most workers, while all of them wait for a database or another service" $((WORKERS * 8)))
 MAX_REQUESTS=$(ask "Max requests per worker" 1000)
 DOMAIN=$(ask "Domain (e.g. example.com)" "")
 [ -n "$DOMAIN" ] || { echo "A domain is required."; exit 1; }
@@ -138,8 +139,13 @@ fi
 sudo chown -R www-data:www-data "$APP_DIR"
 
 echo "== Service"
+# How many connections may wait for a worker. The kernel's 4096 are gone when thousands of visitors come at once.
+if [ "$(cat /proc/sys/net/core/somaxconn 2> /dev/null || echo 16384)" -lt 16384 ]; then
+    echo "net.core.somaxconn = 16384" | sudo tee /etc/sysctl.d/60-php-application-server.conf > /dev/null
+    sudo sysctl -qw net.core.somaxconn=16384 || echo "net.core.somaxconn could not be changed here, going on."
+fi
 if command -v systemctl > /dev/null; then
-    service_unit "$APP_NAME" "$APP_DIR" "$PHP_BIN" "$WORKERS" "$MAX_REQUESTS" | sudo tee "/etc/systemd/system/$APP_NAME.service" > /dev/null
+    service_unit "$APP_NAME" "$APP_DIR" "$PHP_BIN" "$WORKERS" "$MAX_REQUESTS" "$MAX_WORKERS" | sudo tee "/etc/systemd/system/$APP_NAME.service" > /dev/null
     sudo systemctl daemon-reload
     sudo systemctl enable "$APP_NAME"
     sudo systemctl restart "$APP_NAME"

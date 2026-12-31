@@ -30,7 +30,10 @@ final class Master
         foreach ([SIGHUP, SIGUSR2] as $signal) pcntl_signal($signal, function () { $this->reload = true; });
         pcntl_signal(SIGCHLD, function () {}); // only to wake up the select below
 
-        server_log("Listening on {$this->options['listen']} (workers: {$this->options['workers']}, max requests: {$this->options['max-requests']})");
+        $workers = $this->options['workers'] . ($this->options['max-workers'] > $this->options['workers'] ? " to {$this->options['max-workers']}" : '');
+        server_log("Listening on {$this->options['listen']} (workers: $workers, max requests: {$this->options['max-requests']})");
+        $limit = (int) @file_get_contents('/proc/sys/net/core/somaxconn');
+        if ($limit && $limit < $this->options['backlog']) server_log("The kernel lets only $limit connections wait, not {$this->options['backlog']}: see net.core.somaxconn in the README");
         if ($this->options['pid-file'] !== '') file_put_contents($this->options['pid-file'], getmypid() . "\n");
         $this->startPool();
 
