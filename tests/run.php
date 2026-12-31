@@ -324,7 +324,10 @@ test('7 multipart keeps every byte of a file', function () {
         same(preg_replace('/[\x80-\xff]/', '.', $content), $json['files']['raw']['tmp_name'] ?? null, 'raw file');
         same(strlen($content), $json['files']['raw']['size'], 'size');
     }
-    check(!array_filter(glob(sys_get_temp_dir() . '/php_upload_*'), fn($file) => filemtime($file) > time() - 2), 'temporary files are removed');
+    // The worker answers first and removes them after that.
+    $left = fn() => array_filter(glob(sys_get_temp_dir() . '/php_upload_*'), fn($file) => @filemtime($file) > time() - 5);
+    for ($i = 0; $i < 20 && $left(); $i++) usleep(50_000);
+    same([], array_values($left()), 'temporary files left');
 });
 
 test('7 multipart names and $_FILES have the shape PHP gives them', function () {
