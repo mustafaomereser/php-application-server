@@ -27,7 +27,6 @@ final class Pool
         $this->master   = fopen('php://fd/4', 'w');
         if (!$this->listener || !$this->master) usage_error('--pool is internal, start the server without it');
 
-        stream_set_blocking($this->listener, false);
         $this->stopPair   = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
         $this->reportPair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
         stream_set_blocking($this->reportPair[0], false);

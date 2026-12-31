@@ -27,6 +27,9 @@ final class Worker
 {
     /** A client usually writes right after connecting. Waiting this long for it keeps a fresh connection from being parked. */
     private const FIRST_BYTES_US = 5000;
+    /** How long an idle worker waits in accept() before it looks whether it has to stop, and after how many connections. */
+    private const ACCEPT_WAIT_US  = 200_000;
+    private const ACCEPTS_IN_ROW  = 16;
     private const MAX_CONNECTIONS = 200; // select() can watch 1024 descriptors
     private const DRAIN_SECONDS   = 2;
     private const FINISH_SECONDS  = 5;   // for half received requests when the worker ends
@@ -40,6 +43,8 @@ final class Worker
     private int $port  = 80;
     private bool $unix = false;
     private int $outputLevel = 0;
+    private bool $waitInAccept;
+    private int $accepts = 0;
 
     /** @var array<int, Connection> */
     private array $connections = [];
@@ -62,6 +67,11 @@ final class Worker
         socket_getsockname($this->listener, $address, $port);
         $this->unix = $port === null;
         $this->port = $port ?? 80;
+
+        // Only Linux is known to end accept() after SO_RCVTIMEO.
+        $this->waitInAccept = PHP_OS_FAMILY === 'Linux' && @socket_set_option($this->listener, SOL_SOCKET, SO_RCVTIMEO, ['sec' => 0, 'usec' => self::ACCEPT_WAIT_US]);
+        if ($this->waitInAccept) socket_set_block($this->listener);
+        else socket_set_nonblock($this->listener);
 
         // Not all workers should reach the limit in the same moment.
         $this->maxRequests = $options['max-requests'] - random_int(0, intdiv($options['max-requests'], 10));
@@ -93,6 +103,14 @@ final class Worker
 
     private function tick(): void
     {
+        // An idle worker waits in accept(): for a new connection the kernel wakes one worker there, but all that
+        // wait in select(). Now and then it has to go on to the select, which also watches the stop socket.
+        if ($this->waitInAccept && !$this->connections && !$this->ending && $this->accepts++ < self::ACCEPTS_IN_ROW) {
+            if (!$this->accept()) $this->accepts = self::ACCEPTS_IN_ROW;
+            return;
+        }
+        $this->accepts = 0;
+
         $read = $write = [];
         if (!$this->ending) $read = ['stop' => $this->stopSocket, 'listener' => $this->listener];
         foreach ($this->connections as $id => $connection) {
@@ -101,7 +119,7 @@ final class Worker
         }
 
         $none = null;
-        if (!@socket_select($read, $write, $none, 1)) $read = $write = [];
+        if (!@socket_select($read, $write, $none, $this->waitInAccept && !$this->connections ? 0 : 1)) $read = $write = [];
         if (isset($read['stop']) || $this->signalled) $this->end();
 
         foreach ($write as $id => $_) {
@@ -116,27 +134,33 @@ final class Worker
         if (isset($read['listener']) && !$this->ending) $this->accept();
     }
 
-    private function accept(): void
+    private function accept(): bool
     {
+        // With connections to look after it must not wait here if another worker is quicker. The flag belongs to
+        // the socket and not to this process; a worker that sees it by accident just tries again.
+        $mayWait = !$this->connections;
         if ($this->idle) {
             // Another worker may be entirely free: let it go first, and do not drop our client for nothing.
             $read = [$this->idle->socket];
             $none = null;
-            if (@socket_select($read, $none, $none, 0, 1000)) return;
+            if (@socket_select($read, $none, $none, 0, 1000)) return false;
         }
 
+        if ($this->waitInAccept && !$mayWait) socket_set_nonblock($this->listener);
         $socket = @socket_accept($this->listener);
-        if (!$socket) return; // another worker took it
+        if ($this->waitInAccept && !$mayWait) socket_set_block($this->listener);
+        if (!$socket) return false; // another worker took it, or none came
 
         if (count($this->connections) >= self::MAX_CONNECTIONS) $this->close(reset($this->connections));
 
         $peer = '';
-        if (!$this->unix && !@socket_getpeername($socket, $peer)) return; // gone already
+        if (!$this->unix && !@socket_getpeername($socket, $peer)) return true; // gone already
         $connection           = new Connection($socket, $peer, is_trusted($peer, $this->options['trusted-proxies']));
         $connection->deadline = microtime(true) + $this->options['read-timeout'];
 
         $this->connections[spl_object_id($socket)] = $connection;
         $this->receive($connection, true);
+        return true;
     }
 
     private function receive(Connection $connection, bool $fresh = false): void
