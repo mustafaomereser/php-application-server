@@ -1,0 +1,5 @@
+#!/usr/bin/env php
+<?php
+
+// For composer: vendor/bin/app-server
+require __DIR__ . '/../server.php';

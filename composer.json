@@ -1,0 +1,15 @@
+{
+    "name": "mustafaomereser/php-application-server",
+    "description": "A small application server in plain PHP: the application stays in memory and answers many requests.",
+    "type": "library",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.2"
+    },
+    "suggest": {
+        "ext-pcntl": "Required to run the server. Not required to install it, so that a project can also be installed on Windows.",
+        "ext-posix": "Required to run the server.",
+        "ext-sockets": "Required to run the server."
+    },
+    "bin": ["bin/app-server"]
+}
