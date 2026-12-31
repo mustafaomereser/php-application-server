@@ -596,6 +596,56 @@ test('a request that takes too long loses its worker, the others do not', functi
     same([200, 200], [$server->get('/info')->status, $server->get('/sleep?ms=700')->status], 'answers afterwards');
 });
 
+test('AppServer::timeout(): a request sets its own limit, and only its own', function () {
+    $server = new Server(4, extra: ['--request-timeout=1']);
+    $took   = parallel(3, fn($i) => $server->get(['/slow?ms=3500&limit=0', '/slow?ms=2500&limit=6', '/slow?ms=2000&limit=0&then=default&more=5000'][$i], timeout: 9)->body);
+    same(['slow', 'slow', ''], $took(), 'no limit, a longer one, and back to the default');
+    same(1, substr_count($server->log(), 'takes longer than 1 s'), 'one was ended', $server->log());
+    for ($i = 0; $i < 12; $i++) $server->get('/slow?ms=0&limit=0'); // every worker has had one
+    same(0, $server->get('/sleep?ms=5000', timeout: 4)->status, 'the next request has the normal limit');
+
+    $server = new Server(2);
+    same(0, $server->get('/slow?ms=5000&limit=1', timeout: 4)->status, 'a limit without request-timeout');
+    same(200, $server->get('/sleep?ms=1500')->status, 'and none for the next');
+    same(500, $server->get('/slow?ms=0&limit=soon')->status, 'neither seconds nor default');
+});
+
+test('16 hundreds of workers end as quickly as a few', function () {
+    $server = new Server(350);
+    for ($i = 0; $i < 100 && !str_contains($server->log(), 'Workers ready'); $i++) usleep(100_000);
+    posix_kill($server->pid, SIGHUP);
+    for ($i = 0; $i < 100 && substr_count($server->log(), 'Workers ready') < 2; $i++) usleep(100_000);
+    for ($i = 0; $i < 50 && count($server->processes()) > 352; $i++) usleep(100_000);
+    same(352, count($server->processes()), 'processes 5 s after the reload');
+});
+
+test('16 a reload waits for a request without a limit, a stop does not', function () {
+    $server = new Server(2, extra: ['--stop-timeout=1']);
+    $long   = $server->connect();
+    $normal = $server->connect();
+    send($long, '/slow?ms=5000&limit=0');
+    send($normal, '/sleep?ms=5000');
+    usleep(200_000);
+    posix_kill($server->pid, SIGHUP);
+    usleep(600_000);
+    same(200, $server->get('/info')->status, 'the new workers serve');
+    posix_kill($server->pid, SIGHUP); // once more, the long one is two generations old now
+    same('', (string) stream_get_contents($normal), 'the normal one is ended after stop-timeout');
+    same('slow', receive($long, 8)->body, 'the long one is answered');
+    usleep(700_000);
+    same(4, count($server->processes()), 'the old processes are gone');
+
+    $long = $server->connect();
+    send($long, '/slow?ms=20000&limit=0');
+    usleep(200_000);
+    posix_kill($server->pid, SIGHUP);
+    usleep(700_000);
+    $start = microtime(true);
+    posix_kill($server->pid, SIGTERM);
+    while ($server->running() && microtime(true) - $start < 10) usleep(50_000);
+    check(microtime(true) - $start < 4, 'the stop does not wait', microtime(true) - $start);
+});
+
 test('16 a reload replaces the first process too, and leaves nothing open', function () {
     $server = new Server(config: ['workers' => 1, 'pid-file' => 'pid', 'backlog' => 50]);
     $open   = fn() => array_map(fn($pid) => count(scandir("/proc/$pid/fd")), array_slice($server->processes(), 0, 3));

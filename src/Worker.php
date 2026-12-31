@@ -62,13 +62,15 @@ final class Worker
     private int $maxRequests;
     private int $held   = 0;     // memory after the last purge
     private bool $clean = true;  // no request since then
+    private bool $timed     = false; // the pool knows a time limit for the current request
+    private string $what    = '';    // the current request
     private bool $asksLimit = false; // the application has a maxWorkers() that has not answered yet
     private bool $signalled = false;
     private bool $ending    = false;
     private float $endsAt   = 0;
 
     /** The streams stay referenced here, their descriptors close with them. */
-    public function __construct(private array $options, private $listenerStream, private $stopStream, private $reports, private ?Closure $doing = null)
+    public function __construct(private array $options, private $listenerStream, private $stopStream, private $reports, private Closure $doing)
     {
         $this->listener   = socket_import_stream($listenerStream);
         $this->stopSocket = socket_import_stream($stopStream);
@@ -92,6 +94,7 @@ final class Worker
         // query wait in the application. These handlers are for signals from elsewhere (Ctrl-C, kill).
         foreach ([SIGTERM, SIGINT] as $signal) pcntl_signal($signal, function () { $this->signalled = true; });
         pcntl_signal(SIGCHLD, SIG_DFL);
+        AppServer::attach(fn(?int $seconds) => $this->limit($seconds ?? $this->options['request-timeout'], $seconds !== null));
 
         register_shutdown_function($this->died(...));
         $this->catchOutput();
@@ -268,7 +271,8 @@ final class Worker
     private function answer(Connection $connection, object $raw): void
     {
         $this->current = $connection;
-        if ($this->doing) ($this->doing)(microtime(true) . " $raw->method $raw->target");
+        $this->what    = "$raw->method $raw->target";
+        if ($this->options['request-timeout'] > 0) $this->limit($this->options['request-timeout'], false);
         if ($this->idle) $this->closeIdle();
 
         $wanted    = strtolower($raw->headers['connection'] ?? '');
@@ -298,10 +302,20 @@ final class Worker
         $this->send($connection);
 
         $this->reset();
-        if ($this->doing) ($this->doing)('0');
+        $this->what = '';
+        if ($this->timed) ($this->doing)('0');
+        $this->timed = false;
         $this->clean = false;
         if (memory_get_usage(true) > $this->held + self::GROWN_BYTES) $this->purge();
         if ($last) $this->end();
+    }
+
+    /** The pool watches the time: PHP does not get to it while it waits for a database. 0: no limit. */
+    private function limit(int $seconds, bool $own): void
+    {
+        if ($this->what === '') return; // not in a request
+        $this->timed = true;
+        ($this->doing)(($seconds ? sprintf('%.3F', microtime(true) + $seconds) : '0') . " $seconds " . (int) $own . " $this->what");
     }
 
     /** An idle connection must not wait behind the request we are about to run. */

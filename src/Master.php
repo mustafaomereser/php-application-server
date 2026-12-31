@@ -54,7 +54,7 @@ final class Master
             foreach ($this->pools as $id => $pool) $this->check($id, $pool);
 
             if ($this->stop) {
-                foreach ($this->pools as $pool) $this->stopPool($pool);
+                foreach ($this->pools as $pool) $this->stopPool($pool, true);
                 if (!$this->pools) break;
                 continue;
             }
@@ -67,7 +67,7 @@ final class Master
                 foreach ($this->pools as $pool) if ($pool->state === 'starting') $this->stopPool($pool);
                 $this->startPool();
             }
-            if (!array_filter($this->pools, fn($pool) => $pool->state !== 'stopping') && microtime(true) >= $this->startAt) $this->startPool();
+            if (!array_filter($this->pools, fn($pool) => in_array($pool->state, ['starting', 'serving'], true)) && microtime(true) >= $this->startAt) $this->startPool();
         }
 
         if ($path = $this->socketPath()) @unlink($path);
@@ -224,17 +224,22 @@ final class Master
         return $flags;
     }
 
-    private function stopPool(object $pool): void
+    /**
+     * "retiring" after a reload: it ends when its last request does, and that one may have asked for more
+     * time with AppServer::timeout(). "stopping" when the server ends: then nobody gets more than stop-timeout.
+     */
+    private function stopPool(object $pool, bool $final = false): void
     {
-        if ($pool->state === 'stopping') return;
-        $pool->state    = 'stopping';
-        $pool->deadline = microtime(true) + $this->options['stop-timeout'] + 5;
-        posix_kill($pool->pid, SIGUSR1);
+        if ($pool->state === 'stopping' || (!$final && $pool->state === 'retiring')) return;
+        $pool->state    = $final ? 'stopping' : 'retiring';
+        $pool->deadline = $final ? microtime(true) + $this->options['stop-timeout'] + 5 : 0;
+        if ($final) posix_kill($pool->pid, SIGUSR2);
+        posix_kill($pool->pid, SIGUSR1); // a pool of version 1.2 knows only this one
     }
 
     private function check(int $id, object $pool): void
     {
-        $report = $pool->state === 'stopping' || !$pool->status ? '' : (string) fgets($pool->status);
+        $report = !in_array($pool->state, ['starting', 'serving'], true) || !$pool->status ? '' : (string) fgets($pool->status);
 
         if ($report === "ready\n") {
             $pool->state = 'serving';
@@ -253,7 +258,7 @@ final class Master
         if ($pool->state === 'stopping' && $late) posix_kill($pool->pid, SIGKILL);
 
         if (pcntl_waitpid($pool->pid, $status, WNOHANG) !== 0) {
-            if ($pool->state !== 'stopping') server_log('The worker pool died');
+            if (in_array($pool->state, ['starting', 'serving'], true)) server_log('The worker pool died');
             unset($this->pools[$id]);
         }
     }

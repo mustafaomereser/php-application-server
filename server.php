@@ -160,6 +160,7 @@ $args = array_slice($argv, 1);
 // The parent starts this same file again with --pool, see Master::startPool().
 if (($args[0] ?? '') === '--pool') {
     require __DIR__ . '/src/Http.php';
+    require __DIR__ . '/src/AppServer.php'; // before the application, whose autoloader knows it too
     require __DIR__ . '/src/Worker.php';
     require __DIR__ . '/src/Pool.php';
     $options = read_options(array_slice($args, 1));
@@ -172,7 +173,7 @@ if (($args[0] ?? '') === '--pool') {
     Worker::$self->run();
 } elseif (($args[0] ?? '') === '--try') {
     // Before a reload: whether this file, the others and server.json can be read.
-    foreach (['Http', 'Worker', 'Pool'] as $class) require __DIR__ . "/src/$class.php";
+    foreach (['Http', 'AppServer', 'Worker', 'Pool'] as $class) require __DIR__ . "/src/$class.php";
     read_options(array_slice($args, 1));
 } else {
     (new Master(read_options($args), $argv))->run();

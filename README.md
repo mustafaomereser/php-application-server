@@ -110,13 +110,25 @@ php server.php --help
 | `--read-timeout` | 30 | Seconds for the headers to arrive, and for a pause in the body, then `408` |
 | `--write-timeout` | 30 | Seconds a client may stop reading the response |
 | `--keep-alive` | 5 | Seconds an idle connection is kept. 0: close after each response |
-| `--request-timeout` | 0 | Seconds a request may take. Then its worker is killed and replaced, the client gets no answer (nginx: `502`), and the log names the page. 0: no limit |
-| `--stop-timeout` | 30 | Seconds a running request gets to finish on stop and reload, then it is killed |
+| `--request-timeout` | 0 | Seconds a request may take. Then its worker is killed and replaced, the client gets no answer (nginx: `502`), and the log names the page. 0: no limit. See `AppServer::timeout()` below |
+| `--stop-timeout` | 30 | Seconds a running request gets to finish on stop and reload, then it is killed. A reload lets those with `AppServer::timeout()` go on |
 | `--trusted-proxies` | 127.0.0.0/8,::1,unix | Addresses, networks or `unix` whose proxy headers are believed |
 
 `upload_max_filesize` and `post_max_size` do not apply, `--max-body` does. `max_file_uploads` and `max_input_vars` do.
 
 **Behind a proxy:** for a trusted peer `REMOTE_ADDR` comes from `X-Real-IP` (else from the last entry of `X-Forwarded-For`), and `HTTPS` and `SERVER_PORT` from `X-Forwarded-Proto`. Without that header the request counts as plain `http`.
+
+**Work that takes longer:** `request-timeout` is for pages that hang. Where you know that it takes long, say so in the code:
+```php
+AppServer::timeout(0);          // no limit from here on, until the work is done
+$this->buildReport();
+AppServer::timeout('default');  // the normal limit again, counted from here
+```
+- `AppServer::timeout(1800)` gives half an hour from that line on. Forgetting `'default'` does no harm, the next request starts with the normal limit.
+- **A reload waits** for such a request: the new workers serve meanwhile. Stopping or restarting the server does not, it ends the request after `stop-timeout`. Work that must not be lost belongs in a queue.
+- **Recommended:** let only a few of them run at once, half of the workers at most. Each one holds a worker, and when all are taken the whole site waits. The server does not enforce this.
+- nginx gives up after 60 seconds and shows `504`; the work goes on, but nobody sees the answer. Raise `proxy_read_timeout` for that address, or answer at once and show the result later.
+- With PHP-FPM the same line calls `set_time_limit()`, as long as the package is installed with Composer.
 
 **How many workers:** measured on 4 cores with 64 connections. A page that only computes gains little above 1 to 2 workers per core (72,000 requests/s with 4 workers, 79,600 with 6, no more after that). A page with a MySQL query, the database running on other cores, went from 16,300 requests/s with 4 workers to 35,000 with 16, and not higher with 32. Pages that wait for other services need more, about as many as are waiting at the same time. Every worker holds its own copy of the application and its own database connection.
 
@@ -185,6 +197,9 @@ User=www-data
 Group=www-data
 Restart=always
 KillMode=mixed
+# A worker that takes all the memory is replaced, the others go on.
+OOMPolicy=continue
+LimitNOFILE=65536
 TimeoutStopSec=40
 
 [Install]
@@ -239,7 +254,7 @@ Leave `proxy_buffering` and `proxy_request_buffering` on, which is the default: 
 
 ### Tests and debugging
 ```bash
-php tests/run.php                   # all tests, about 60 seconds, Linux only
+php tests/run.php                   # all tests, about 75 seconds, Linux only
 php tests/run.php --filter=reload
 
 curl -i http://127.0.0.1:8080/
@@ -358,12 +373,24 @@ php server.php --help
 | `--write-timeout` | 30 | İstemcinin cevabı okumaya ara verebileceği saniye |
 | `--keep-alive` | 5 | Boştaki bağlantının tutulacağı saniye. 0: her cevaptan sonra kapat |
 | `--request-timeout` | 0 | Bir isteğin sürebileceği saniye. Aşılırsa worker'ı öldürülüp yenilenir, istemci cevap alamaz (nginx: `502`), sayfanın adı log'a yazılır. 0: sınır yok |
-| `--stop-timeout` | 30 | Durma ve yenilemede çalışan isteğe tanınan saniye, sonra öldürülür |
+| `--stop-timeout` | 30 | Durma ve yenilemede çalışan isteğe tanınan saniye, sonra öldürülür. Yenileme, `AppServer::timeout()` kullananları bekler |
 | `--trusted-proxies` | 127.0.0.0/8,::1,unix | Proxy header'larına inanılacak adresler, ağlar veya `unix` |
 
 `upload_max_filesize` ve `post_max_size` geçerli değildir, yerine `--max-body` geçerlidir. `max_file_uploads` ve `max_input_vars` geçerlidir.
 
 **Proxy arkasında:** güvenilen bir uçtan gelen istekte `REMOTE_ADDR` değeri `X-Real-IP`'den (yoksa `X-Forwarded-For`'un son değerinden), `HTTPS` ve `SERVER_PORT` ise `X-Forwarded-Proto`'dan alınır. Bu header yoksa istek düz `http` sayılır.
+
+**Uzun süren işler:** `request-timeout` takılan sayfalar içindir. Uzun süreceğini bildiğiniz yerde kodda söyleyin:
+```php
+AppServer::timeout(0);          // buradan sonra sınır yok, iş bitene kadar sürer
+$this->raporuHazirla();
+AppServer::timeout('default');  // yine normal sınır, buradan itibaren sayılır
+```
+- `AppServer::timeout(1800)` o satırdan itibaren yarım saat verir. `'default'` yazmayı unutmak sorun olmaz, sonraki istek normal sınırla başlar.
+- **Yenileme (reload) böyle bir isteği bekler**, yeni worker'lar bu sırada siteyi açık tutar. Durdurma ve yeniden başlatma beklemez, `stop-timeout` sonunda isteği keser. Kaybolmaması gereken iş kuyrukta durmalıdır.
+- **Öneri:** aynı anda az sayıda çalışsın, en fazla worker'ların yarısı. Her biri bir worker tutar, hepsi dolarsa bütün site bekler. Sunucu bunu zorlamaz.
+- nginx 60 saniye sonra vazgeçip `504` gösterir; iş sürer ama cevabı kimse görmez. O adres için `proxy_read_timeout`'u artırın ya da hemen cevap verip sonucu sonra gösterin.
+- PHP-FPM'de aynı satır `set_time_limit()` çağırır, paket Composer ile kuruluysa.
 
 **Kaç worker:** 4 çekirdekte, 64 bağlantıyla ölçüldü. Yalnız hesap yapan bir sayfa çekirdek başına 1-2 worker'dan sonra az kazanır (4 worker ile saniyede 72.000 istek, 6 ile 79.600, sonrasında artış yok). MySQL sorgusu yapan bir sayfa, veritabanı başka çekirdeklerdeyken, 4 worker ile 16.300'den 16 worker ile 35.000'e çıktı, 32 ile artmadı. Başka servisleri bekleyen sayfalar daha fazlasını ister: aynı anda bekleyen istek sayısı kadar. Her worker uygulamanın kendi kopyasını ve kendi veritabanı bağlantısını tutar.
 
@@ -430,7 +457,7 @@ systemd birimi ve nginx ayarı İngilizce bölümdeki **Manual production setup*
 
 ### Test ve hata ayıklama
 ```bash
-php tests/run.php                   # bütün testler, yaklaşık 60 saniye, yalnız Linux
+php tests/run.php                   # bütün testler, yaklaşık 75 saniye, yalnız Linux
 php tests/run.php --filter=reload
 
 curl -i http://127.0.0.1:8080/

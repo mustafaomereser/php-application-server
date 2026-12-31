@@ -23,6 +23,12 @@ class App
             case '/sleep':
                 for ($end = microtime(true) + $req->query['ms'] / 1000; ($left = $end - microtime(true)) > 0;) usleep((int) ($left * 1e6));
                 return $this->answer('slept', $keepAlive);
+            case '/slow':
+                if (isset($req->query['limit'])) AppServer::timeout($req->query['limit']);
+                usleep((int) $req->query['ms'] * 1000);
+                if (isset($req->query['then'])) AppServer::timeout($req->query['then']);
+                usleep((int) ($req->query['more'] ?? 0) * 1000);
+                return $this->answer('slow', $keepAlive);
             case '/burn':
                 for ($end = microtime(true) + $req->query['ms'] / 1000; microtime(true) < $end;) md5('x');
                 return $this->answer('burned', $keepAlive);

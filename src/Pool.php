@@ -2,7 +2,7 @@
 
 /**
  * Parent of the workers: forks them, replaces the ones that end, and stops them when the master
- * sends SIGUSR1 or is gone. It never loads the application, so a new worker always boots it itself.
+ * says so or is gone. SIGUSR1: a reload, requests with a limit of their own may go on. SIGUSR2: the end. It never loads the application, so a new worker always boots it itself.
  */
 final class Pool
 {
@@ -12,7 +12,7 @@ final class Pool
     /** Parts of the memory that stay free: none are started below the first, and some let go below the second. */
     private const KEEP_FREE = 0.15;
     private const TOO_FULL  = 0.05;
-    /** What a worker is doing, one record for each: when the request began, and which it is. */
+    /** What a worker is doing: "<until when> <seconds> <1: its own limit> <request>", or "0". */
     private const RECORD = 256;
 
     private $listener;
@@ -32,8 +32,7 @@ final class Pool
     private float $shrinkAt = 0;
     private int $limit;              // max-workers, or less if the application says so
     private bool $full      = false; // no memory for more, already logged
-    private $records        = null;
-    private string $recordsPath = '';
+    private bool $final     = false; // told to end, not only to make room for new workers
     private float $timedAt  = 0;
 
     public function __construct(private array $options)
@@ -46,21 +45,32 @@ final class Pool
         $this->reportPair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
         stream_set_blocking($this->reportPair[0], false);
 
-        $this->limit = $options['max-workers'];
-        if ($options['request-timeout'] > 0) {
-            $this->recordsPath = tempnam(sys_get_temp_dir(), 'app-server-');
-            $this->records     = fopen($this->recordsPath, 'r+');
-            stream_set_read_buffer($this->records, 0);
-        }
-        $this->elastic = $options['max-workers'] > $options['workers'];
+        $this->limit = min($options['max-workers'], $this->files());
+        $this->elastic = $this->limit > $options['workers'];
         for ($i = 0; $i < $options['workers']; $i++) $this->addSlot();
+    }
+
+    /** Two files stay open here for every worker, and many systems allow 1024 unless one asks for more. Returns for how many workers they last. */
+    private function files(): int
+    {
+        if (!function_exists('posix_getrlimit')) return PHP_INT_MAX;
+        $wanted = max($this->options['workers'], $this->options['max-workers']) * 2 + 32;
+        $limits = posix_getrlimit();
+        $soft   = $limits['soft openfiles'] ?? 'unlimited';
+        $hard   = $limits['hard openfiles'] ?? 'unlimited';
+        if ($soft === 'unlimited' || $soft >= $wanted) return PHP_INT_MAX;
+        if ($hard !== 'unlimited') $wanted = min($wanted, $hard);
+        if (function_exists('posix_setrlimit') && @posix_setrlimit(POSIX_RLIMIT_NOFILE, $wanted, $hard === 'unlimited' ? -1 : $hard)) $soft = $wanted; // from PHP 8.3
+        $fit = max(1, intdiv($soft - 32, 2));
+        if ($fit < max($this->options['workers'], $this->options['max-workers'])) server_log("Only $soft files may be open, enough for $fit workers: raise LimitNOFILE");
+        return $fit;
     }
 
     /** "stop" is our end of a socket pair. The worker stops when it closes, which it also does if we die. */
     private function addSlot(): void
     {
         for ($number = 0; isset($this->slots[$number]); $number++);
-        $this->slots[$number] = (object) ['pid' => 0, 'ready' => false, 'failures' => 0, 'startAt' => 0.0, 'stop' => null, 'record' => 0];
+        $this->slots[$number] = (object) ['pid' => 0, 'ready' => false, 'failures' => 0, 'startAt' => 0.0, 'stop' => null, 'record' => null];
     }
 
     /** Returns in every worker, right after the fork. The pool itself ends in here. */
@@ -68,10 +78,11 @@ final class Pool
     {
         pcntl_async_signals(true);
         // The master decides. Ctrl-C reaches the whole process group and must not end us before it.
-        foreach ([SIGTERM, SIGINT, SIGHUP, SIGUSR2, SIGCHLD] as $signal) pcntl_signal($signal, function () {});
+        foreach ([SIGTERM, SIGINT, SIGHUP, SIGCHLD] as $signal) pcntl_signal($signal, function () {});
 
         $stop = false;
         pcntl_signal(SIGUSR1, function () use (&$stop) { $stop = true; });
+        pcntl_signal(SIGUSR2, function () use (&$stop) { $stop = $this->final = true; });
         $master = posix_getppid();
         $stdin  = [STDIN];
 
@@ -91,22 +102,17 @@ final class Pool
             $this->readReports();
             $this->reap();
             if ($this->elastic && $this->reported) $this->resize();
-            if ($this->records) $this->endLate();
+            $this->endLate();
         }
 
-        $this->stop();
+        $this->stop($master);
         exit(0);
     }
 
     private function fork(int $number, object $slot): ?Worker
     {
         $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
-        // Not the number of the slot: the worker that leaves it may still be at work.
-        $taken = array_column([...array_filter($this->slots, fn($other) => $other->pid), ...$this->leaving], 'record');
-        for ($record = 0; in_array($record, $taken, true); $record++);
-        $slot->record = $record;
-        if ($this->records) $this->write($this->records, $record, '0');
-
+        [$slot->record, $log] = self::record();
         $pid = $pair ? pcntl_fork() : -1;
         if ($pid === -1) {
             server_log('fork failed, trying again');
@@ -122,26 +128,60 @@ final class Pool
 
         // The worker. Our ends of the stop pairs must not live on in it, not those of the others either.
         fclose($pair[0]);
-        foreach ($this->slots as $other) if (is_resource($other->stop)) fclose($other->stop);
+        foreach ([...$this->slots, ...$this->leaving] as $other) {
+            if (is_resource($other->stop)) fclose($other->stop);
+            if (is_resource($other->record)) fclose($other->record);
+        }
         fclose($this->reportPair[0]);
         fclose($this->master);
         fclose(STDIN);
         $this->master = fopen('/dev/null', 'r'); // takes descriptor 0, so the application cannot read our control pipe
         define('WORKER_ID', $number);
-        $log = null;
-        if ($this->records) {
-            // Opened anew: a copy would share its position with ours and with the other workers.
-            $log = fopen($this->recordsPath, 'r+');
-            stream_set_write_buffer($log, 0);
-            fclose($this->records);
-        }
-        return new Worker($this->options, $this->listener, $pair[1], $this->reportPair[1], $log ? fn(string $what) => self::write($log, $record, $what) : null);
+        // select() knows only numbers below 1024, and with hundreds of workers ours is above. A copy takes the lowest free one.
+        $stop = self::lowest($pair[1]) ?? $pair[1];
+        // When the memory is gone, the kernel should take a worker and not one of the two that replace it.
+        @file_put_contents('/proc/self/oom_score_adj', '500');
+        return new Worker($this->options, $this->listener, $stop, $this->reportPair[1], function (string $what) use ($log) {
+            if (!$log) return;
+            fseek($log, 0);
+            @fwrite($log, str_pad(substr($what, 0, self::RECORD - 1), self::RECORD - 1) . "\n");
+        });
     }
 
-    private static function write($file, int $record, string $what): void
+    private static function lowest($stream)
     {
-        fseek($file, $record * self::RECORD);
-        fwrite($file, str_pad(substr($what, 0, self::RECORD - 1), self::RECORD - 1) . "\n");
+        $inode = fstat($stream)['ino'];
+        foreach (@scandir('/proc/self/fd') ?: [] as $number) {
+            if ((int) $number > 900 && (@stat("/proc/self/fd/$number")['ino'] ?? 0) === $inode) return @fopen("php://fd/$number", 'r+') ?: null;
+        }
+        return null;
+    }
+
+    /** A file for one worker, opened to read and to write. It has no name any more: nothing is left behind, and nobody can delete it. */
+    private static function record(): array
+    {
+        foreach (['/dev/shm', sys_get_temp_dir()] as $dir) {
+            if (!is_writable($dir) || !$path = @tempnam($dir, 'app-server-')) continue;
+            $read  = @fopen($path, 'r');
+            $write = @fopen($path, 'r+');
+            @unlink($path);
+            if (!$read || !$write) continue;
+            stream_set_read_buffer($read, 0);
+            stream_set_write_buffer($write, 0);
+            if (@fwrite($write, str_repeat(' ', self::RECORD)) !== self::RECORD) continue; // the disk is full
+            return [$read, $write];
+        }
+        server_log('No temporary file can be written, so there is no time limit for the requests of this worker');
+        return [null, null];
+    }
+
+    /** [until when, seconds, whether it has asked for them itself, the request], null while there is no limit to look at. */
+    private static function doing(object $slot): ?array
+    {
+        if (!is_resource($slot->record)) return null;
+        fseek($slot->record, 0);
+        $parts = explode(' ', trim((string) fread($slot->record, self::RECORD)), 4);
+        return count($parts) === 4 ? [(float) $parts[0], (int) $parts[1], $parts[2] === '1', $parts[3]] : null;
     }
 
     /** Kills the workers whose request takes too long. They cannot do it: PHP does not get to it while it waits for a database. */
@@ -152,10 +192,9 @@ final class Pool
         $this->timedAt = $now + 1;
         foreach ([...$this->slots, ...$this->leaving] as $slot) {
             if (!$slot->pid) continue;
-            fseek($this->records, $slot->record * self::RECORD);
-            [$began, $what] = explode(' ', trim((string) fread($this->records, self::RECORD)), 2) + ['0', ''];
-            if (!(float) $began || $now - (float) $began <= $this->options['request-timeout']) continue;
-            server_log("$what takes longer than {$this->options['request-timeout']} s, ending its worker");
+            [$until, $seconds, , $what] = self::doing($slot) ?? [0, 0, false, ''];
+            if (!$until || $now <= $until) continue;
+            server_log("$what takes longer than $seconds s, ending its worker");
             posix_kill($slot->pid, SIGKILL);
         }
     }
@@ -165,7 +204,7 @@ final class Pool
         while ($line = fgets($this->reportPair[0])) {
             [$what, $pid] = explode(' ', trim($line));
             if ($what === 'limit') {
-                $this->limit = max($this->options['workers'], min($this->options['max-workers'], (int) $pid));
+                $this->limit = max($this->options['workers'], min($this->limit, (int) $pid));
                 continue;
             }
             foreach ($this->slots as $slot) {
@@ -331,16 +370,32 @@ final class Pool
         return $asleep * 2 >= $looked;
     }
 
-    private function stop(): void
+    private function stop(int $master): void
     {
         foreach ($this->slots as $slot) if (is_resource($slot->stop)) fclose($slot->stop);
         $deadline = microtime(true) + $this->options['stop-timeout'];
-        while (pcntl_waitpid(-1, $status, WNOHANG) !== -1) {
-            if (microtime(true) > $deadline) {
-                foreach ([...array_column($this->slots, 'pid'), ...array_keys($this->leaving)] as $pid) if ($pid) posix_kill($pid, SIGKILL);
+        $told     = $this->final;
+        while (($pid = pcntl_waitpid(-1, $status, WNOHANG)) !== -1) {
+            if ($pid > 0) {
+                // Gone: neither late nor to be killed, the number may belong to somebody else soon.
+                unset($this->leaving[$pid]);
+                foreach ($this->slots as $slot) if ($slot->pid === $pid) $slot->pid = 0;
+                continue;
             }
-            usleep(10_000); // SIGCHLD ends it early
+            // Nobody needs the reports now, but unread they fill the socket: from some 280 workers on, the rest could not say that it leaves.
+            stream_get_contents($this->reportPair[0]);
+            if (posix_getppid() !== $master) $this->final = true;
+            if ($this->final && !$told) {
+                $told     = true;
+                $deadline = microtime(true) + $this->options['stop-timeout'];
+            }
+            if (microtime(true) > $deadline) {
+                foreach ([...$this->slots, ...$this->leaving] as $slot) {
+                    if ($slot->pid && ($this->final || !(self::doing($slot)[2] ?? false))) posix_kill($slot->pid, SIGKILL);
+                }
+            }
+            $this->endLate();
+            usleep(microtime(true) > $deadline ? 200_000 : 10_000); // SIGCHLD ends it early
         }
-        if ($this->records) @unlink($this->recordsPath);
     }
 }

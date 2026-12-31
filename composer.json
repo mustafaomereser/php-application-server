@@ -11,5 +11,8 @@
         "ext-posix": "Required to run the server.",
         "ext-sockets": "Required to run the server."
     },
+    "autoload": {
+        "classmap": ["src/AppServer.php"]
+    },
     "bin": ["bin/app-server"]
 }

@@ -84,6 +84,9 @@ Group=www-data
 Restart=always
 # The signal goes to the main process only, it stops the workers after their running request.
 KillMode=mixed
+# A worker that takes all the memory is replaced, the others go on.
+OOMPolicy=continue
+LimitNOFILE=65536
 TimeoutStopSec=40
 
 [Install]
