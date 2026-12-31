@@ -42,7 +42,7 @@ final class Server
         self::$all = [];
     }
 
-    public function __construct(int $workers = 2, int $maxRequests = 100000, array $extra = [], array $php = [])
+    public function __construct(int $workers = 2, int $maxRequests = 100000, array $extra = [], array $php = [], private ?array $config = null)
     {
         global $server;
         $probe      = stream_socket_server('tcp://127.0.0.1:0');
@@ -53,6 +53,7 @@ final class Server
         mkdir($this->dir);
         copy(__DIR__ . '/App.php', "$this->dir/App.php");
         $this->version('one');
+        if ($config !== null) $this->config($config);
 
         $this->start($workers, $maxRequests, $extra, $php);
         self::$all[] = $this;
@@ -77,8 +78,14 @@ final class Server
     {
         global $server;
         $log           = ['file', "$this->dir/log", 'a'];
-        $this->process = proc_open([PHP_BINARY, ...$php, $server, $this->port, $workers, $maxRequests, ...$extra], [['file', '/dev/null', 'r'], $log, $log], $pipes, $this->dir);
+        $arguments     = $this->config === null ? [$this->port, $workers, $maxRequests] : ["$this->dir/server.json"];
+        $this->process = proc_open([PHP_BINARY, ...$php, $server, ...$arguments, ...$extra], [['file', '/dev/null', 'r'], $log, $log], $pipes, $this->config === null ? $this->dir : '/');
         $this->pid     = proc_get_status($this->process)['pid'];
+    }
+
+    public function config(array $config): void
+    {
+        file_put_contents("$this->dir/server.json", json_encode($config + ['listen' => "127.0.0.1:$this->port"]));
     }
 
     public function version(string $version): void
@@ -572,6 +579,55 @@ test('16 a worker that cannot start is not forked in a tight loop', function () 
     check($tries >= 1 && $tries <= 3, 'tries in 2 s', $tries);
     unlink("$server->dir/broken");
     same(200, $server->get('/info', timeout: 5)->status, 'it recovers');
+});
+
+test('server.json: options, paths from its directory, php settings', function () {
+    $server = new Server(config: ['app' => 'App.php', 'workers' => 3, 'max-body' => '1K', 'pid-file' => 'pid', 'php' => ['memory_limit' => '77M']]);
+    $info   = json_decode($server->get('/info')->body);
+    same($server->dir, $info->dir, 'working directory');
+    same('77M', $info->limit, 'php setting');
+    same(413, $server->get('/echo', [], 'POST', str_repeat('x', 2000))->status, 'max-body');
+    same(5, count($server->processes()), 'first process, pool and 3 workers');
+    same($server->pid, (int) file_get_contents("$server->dir/pid"), 'pid-file');
+
+    posix_kill($server->pid, SIGTERM);
+    for ($i = 0; $i < 60 && $server->running(); $i++) usleep(50_000);
+    check(!is_file("$server->dir/pid"), 'the pid file is removed');
+});
+
+test('server.json: the command line wins', function () {
+    $server = new Server(extra: ['--workers=1'], config: ['workers' => 3]);
+    same(3, count($server->processes()), 'first process, pool and 1 worker');
+});
+
+test('server.json: a reload reads it again, a broken one changes nothing', function () {
+    $server = new Server(config: ['workers' => 1, 'php' => ['memory_limit' => '77M']]);
+    $server->config(['workers' => 2, 'php' => ['memory_limit' => '88M']]);
+    posix_kill($server->pid, SIGHUP);
+    usleep(1_500_000);
+    same('88M', json_decode($server->get('/info')->body)->limit, 'after the reload');
+    same(4, count($server->processes()), 'first process, pool and 2 workers');
+
+    file_put_contents("$server->dir/server.json", '{"workers": 5,}');
+    posix_kill($server->pid, SIGHUP);
+    usleep(1_500_000);
+    same('88M', json_decode($server->get('/info')->body)->limit, 'the old workers serve');
+    same(4, count($server->processes()), 'and nothing was added');
+    check(str_contains($server->log(), 'is not valid JSON'), 'the reason is in the log');
+});
+
+test('server.json: mistakes are named', function () {
+    global $server;
+    $file = tempnam(sys_get_temp_dir(), 'server-test-') . '.json';
+    foreach (['{"worker": 2}' => 'unknown option "worker"', '{"workers": [2]}' => '"workers" wants', '{' => 'not valid JSON', '{"dir": "/no/such"}' => 'does not exist', '{"app": "no.php"}' => 'does not exist'] as $json => $expected) {
+        file_put_contents($file, $json);
+        exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($server) . " $file 2>&1", $output, $status);
+        same(2, $status, "exit code for $json");
+        check(str_contains(implode("\n", $output), $expected), "message for $json", $output);
+        $output = [];
+    }
+    unlink($file);
+    unlink(substr($file, 0, -5));
 });
 
 test('no memory growth over many requests', function () {

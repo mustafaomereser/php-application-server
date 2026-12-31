@@ -46,8 +46,45 @@ class App
 - An exception from `handle()` is logged and answered with a plain `500`. After `exit()` or a fatal error the worker is replaced. If `reset()` throws, the worker is replaced too.
 - `WORKER_ID` is the number of the worker.
 
+### Install
+Clone the repository, or add it to a project with Composer:
+
+```bash
+composer require mustafaomereser/php-application-server
+vendor/bin/app-server server.json       # the same as php server.php server.json
+```
+
+### server.json
+Put it into your project and start the server with it:
+
+```json
+{
+    "dir": ".",
+    "app": "App.php",
+    "listen": "unix:/run/myapp/app.sock",
+    "workers": 8,
+    "max-requests": 1000,
+    "max-body": "16M",
+    "pid-file": "/run/myapp/app.pid",
+    "trusted-proxies": ["unix", "10.0.0.0/8"],
+    "php": {
+        "opcache.enable_cli": 1,
+        "opcache.validate_timestamps": 0,
+        "opcache.jit": "tracing",
+        "opcache.jit_buffer_size": "64M"
+    }
+}
+```
+
+- `dir` is the working directory of the application. Default: the directory of the file. Other paths in the file start there.
+- The names are those of the options below. All are optional.
+- `php` holds settings for the workers, as with `php -d`.
+- An option on the command line wins over the file.
+- Without arguments, a `server.json` in the current directory is used.
+
 ### Start
 ```bash
+php server.php /var/www/myapp/server.json
 php server.php                      # 127.0.0.1:8080, 20 workers
 php server.php 8080 4 1000          # [port] [workers] [maxRequests]
 php server.php --listen=unix:/run/myapp/app.sock --workers=4
@@ -62,7 +99,9 @@ php server.php --help
 | `--listen` | | `host:port` or `unix:/path`, instead of the port |
 | `--socket-mode` | 0660 | File mode of the unix socket. nginx needs write access |
 | `--backlog` | 4096 | Connections that may wait for a free worker. The kernel caps it at `net.core.somaxconn` |
-| `--app` | App.php | File with the `App` class. Default: in the current directory, else next to `server.php` |
+| `--dir` | | Working directory of the application |
+| `--app` | App.php | File with the `App` class. Default: in the working directory, else next to `server.php` |
+| `--pid-file` | | The id of the first process is written here, for the signals below |
 | `--max-head` | 16K | Largest request line and headers together, above it `431` |
 | `--max-body` | 16M | Largest request body, above it `413`. Bodies are held in memory |
 | `--read-timeout` | 30 | Seconds for the headers to arrive, and for a pause in the body, then `408` |
@@ -86,7 +125,7 @@ php server.php --help
 - A reload starts a fresh PHP process, so new code is used also with `opcache.validate_timestamps=0`. For the moment of the change both sets of workers are in memory.
 - If the new workers do not start (a syntax error, an exception in the constructor), the old ones keep serving. The reason is in the log.
 - A worker that cannot start is tried again after 1, 2, 4 ... 30 seconds.
-- A reload does not change the options and does not replace the first process. After a change of the options or of `src/Master.php`, restart.
+- A reload reads `server.json` again, except `listen`, `socket-mode`, `backlog`, `pid-file` and `stop-timeout`. After a change of these, of the command line or of `src/Master.php`, restart. A mistake in the file is logged and the old workers stay.
 - The log goes to STDERR, with systemd to the journal.
 
 ### Production setup
@@ -236,8 +275,45 @@ class App
 - `handle()` içinden çıkan exception log'a yazılır, istemciye sade bir `500` gider. `exit()` veya fatal error sonrası worker yenilenir. `reset()` exception atarsa da yenilenir.
 - `WORKER_ID` worker'ın numarasıdır.
 
+### Kurulum
+Repoyu klonlayın ya da Composer ile projeye ekleyin:
+
+```bash
+composer require mustafaomereser/php-application-server
+vendor/bin/app-server server.json       # php server.php server.json ile aynı
+```
+
+### server.json
+Projenize koyun ve sunucuyu onunla başlatın:
+
+```json
+{
+    "dir": ".",
+    "app": "App.php",
+    "listen": "unix:/run/myapp/app.sock",
+    "workers": 8,
+    "max-requests": 1000,
+    "max-body": "16M",
+    "pid-file": "/run/myapp/app.pid",
+    "trusted-proxies": ["unix", "10.0.0.0/8"],
+    "php": {
+        "opcache.enable_cli": 1,
+        "opcache.validate_timestamps": 0,
+        "opcache.jit": "tracing",
+        "opcache.jit_buffer_size": "64M"
+    }
+}
+```
+
+- `dir` uygulamanın çalışma dizinidir. Varsayılan: dosyanın bulunduğu dizin. Dosyadaki diğer yollar buradan başlar.
+- Adlar aşağıdaki seçeneklerle aynıdır. Hepsi isteğe bağlıdır.
+- `php`, worker'ların PHP ayarlarıdır, `php -d` gibi.
+- Komut satırındaki seçenek dosyadakini ezer.
+- Parametre verilmezse bulunulan dizindeki `server.json` kullanılır.
+
 ### Başlatma
 ```bash
+php server.php /var/www/myapp/server.json
 php server.php                      # 127.0.0.1:8080, 20 worker
 php server.php 8080 4 1000          # [port] [worker sayısı] [maxRequests]
 php server.php --listen=unix:/run/myapp/app.sock --workers=4
@@ -252,7 +328,9 @@ php server.php --help
 | `--listen` | | Port yerine `host:port` veya `unix:/yol` |
 | `--socket-mode` | 0660 | Unix soketinin dosya izni. nginx'in yazma izni olmalı |
 | `--backlog` | 4096 | Boş worker bekleyebilecek bağlantı sayısı. Çekirdek bunu `net.core.somaxconn` ile sınırlar |
-| `--app` | App.php | `App` sınıfının dosyası. Varsayılan: bulunulan dizinde, yoksa `server.php`'nin yanında |
+| `--dir` | | Uygulamanın çalışma dizini |
+| `--app` | App.php | `App` sınıfının dosyası. Varsayılan: çalışma dizininde, yoksa `server.php`'nin yanında |
+| `--pid-file` | | İlk sürecin numarası buraya yazılır, aşağıdaki sinyaller için |
 | `--max-head` | 16K | İstek satırı ve header'ların toplam sınırı, aşılırsa `431` |
 | `--max-body` | 16M | İstek gövdesi sınırı, aşılırsa `413`. Gövde bellekte tutulur |
 | `--read-timeout` | 30 | Header'ların gelmesi ve gövdedeki duraklama için saniye, sonra `408` |
@@ -276,7 +354,7 @@ php server.php --help
 - Yenileme yeni bir PHP süreci başlatır; `opcache.validate_timestamps=0` ile de yeni kod kullanılır. Geçiş anında iki worker takımı birden bellektedir.
 - Yeni worker'lar başlamazsa (sözdizimi hatası, constructor'da exception) eskiler çalışmaya devam eder. Nedeni log'dadır.
 - Başlayamayan worker 1, 2, 4 ... 30 saniye arayla yeniden denenir.
-- Yenileme seçenekleri değiştirmez ve ilk süreci yenilemez. Seçenekler veya `src/Master.php` değiştiyse yeniden başlatın.
+- Yenileme `server.json`'ı yeniden okur; `listen`, `socket-mode`, `backlog`, `pid-file` ve `stop-timeout` hariç. Bunlar, komut satırı veya `src/Master.php` değiştiyse yeniden başlatın. Dosyadaki hata log'a yazılır, eski worker'lar çalışmaya devam eder.
 - Log STDERR'e yazılır, systemd ile journal'a gider.
 
 ### Üretim ortamı kurulumu

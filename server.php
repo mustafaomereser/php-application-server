@@ -1,6 +1,7 @@
 <?php
 
 /**
+ * php server.php server.json [--name=value ...]
  * php server.php [port] [workers] [maxRequests] [--name=value ...]
  *
  * This process holds the listening socket and nothing of the application. The workers live under a
@@ -17,7 +18,9 @@ const OPTIONS = [
     'listen'          => ['', 'host:port or unix:/path, instead of the port'],
     'socket-mode'     => ['0660', 'file mode of the unix socket'],
     'backlog'         => ['4096', 'connections that may wait for a free worker; the kernel caps it at somaxconn'],
+    'dir'             => ['', 'working directory of the application, default: where server.json is, else the current one'],
     'app'             => ['', 'file with the App class, default App.php'],
+    'pid-file'        => ['', 'write the process id here'],
     'max-head'        => ['16K', 'largest request line + headers, above it 431'],
     'max-body'        => ['16M', 'largest request body, above it 413'],
     'read-timeout'    => ['30', 'seconds for the headers to arrive, and for a pause in the body'],
@@ -39,16 +42,62 @@ function usage_error(string $message): never
     exit(2);
 }
 
+/** The names are those of the options, plus "php": settings for the workers, as with php -d. */
+function read_config(string $file): array
+{
+    $json = @file_get_contents($file);
+    if ($json === false) throw new RuntimeException("Cannot read $file");
+    $config = json_decode($json, true);
+    if (!is_array($config)) throw new RuntimeException("$file is not valid JSON: " . json_last_error_msg());
+
+    $php = $config['php'] ?? [];
+    unset($config['php']);
+    if (!is_array($php)) throw new RuntimeException("$file: \"php\" wants an object");
+    foreach ($php as $name => $value) {
+        if (!is_scalar($value)) throw new RuntimeException("$file: \"php\": \"$name\" wants one value");
+        $php[$name] = is_bool($value) ? (string) (int) $value : (string) $value;
+    }
+
+    foreach ($config as $name => $value) {
+        if (!isset(OPTIONS[$name])) throw new RuntimeException("$file: unknown option \"$name\"");
+        if ($name === 'trusted-proxies' && is_array($value)) $value = implode(',', $value);
+        if (!is_string($value) && !is_int($value)) throw new RuntimeException("$file: \"$name\" wants a text or a number");
+        $config[$name] = (string) $value;
+    }
+    return $config + ['php' => $php];
+}
+
+function absolute_path(string $path, string $dir): string
+{
+    if ($path === '.') return $dir;
+    return $path === '' || $path[0] === '/' ? $path : "$dir/$path";
+}
+
+/** Paths in server.json start at its "dir", the ones on the command line at the current directory. */
+function absolute_paths(array $options, string $dir): array
+{
+    foreach (['app', 'pid-file'] as $name) if (isset($options[$name])) $options[$name] = absolute_path($options[$name], $dir);
+    if (str_starts_with($options['listen'] ?? '', 'unix:')) $options['listen'] = 'unix:' . absolute_path(substr($options['listen'], 5), $dir);
+    return $options;
+}
+
 function read_options(array $args): array
 {
     $options    = array_map(fn($option) => $option[0], OPTIONS);
     $positional = ['port', 'workers', 'max-requests'];
+    $given      = [];
+    $config     = is_file('server.json') ? 'server.json' : null;
 
     foreach ($args as $arg) {
         if ($arg === '--help') {
-            echo "php server.php [port] [workers] [maxRequests] [--name=value ...]\n\n";
+            echo "php server.php server.json [--name=value ...]\nphp server.php [port] [workers] [maxRequests] [--name=value ...]\n\n"
+                . "Without a file, server.json of the current directory is read if there is one.\n\n";
             foreach (OPTIONS as $name => [$default, $help]) printf("  --%-16s %s%s\n", $name, $help, $default === '' ? '' : " ($default)");
             exit(0);
+        }
+        if (str_ends_with($arg, '.json') && !str_starts_with($arg, '--')) {
+            $config = $arg;
+            continue;
         }
         if (str_starts_with($arg, '--')) {
             [$name, $value] = explode('=', substr($arg, 2), 2) + [1 => ''];
@@ -57,8 +106,27 @@ function read_options(array $args): array
             $value = $arg;
             $name  = array_shift($positional) ?? usage_error("Unexpected argument $arg");
         }
-        $options[$name] = $value;
+        $given[$name] = $value;
     }
+
+    $here              = getcwd();
+    $options['dir']    = $here;
+    $options['php']    = [];
+    $options['config'] = $config === null ? null : absolute_path($config, $here);
+    if ($config !== null) {
+        try {
+            $read = read_config($options['config']);
+        } catch (RuntimeException $e) {
+            usage_error($e->getMessage());
+        }
+        $read['dir'] = absolute_path($read['dir'] ?? '.', dirname($options['config']));
+        $options     = absolute_paths($read, $read['dir']) + $options;
+        // A port on the command line has to win over the file's "listen".
+        if (isset($given['port'])) $options['listen'] = '';
+    }
+    if (isset($given['dir'])) $given['dir'] = absolute_path($given['dir'], $here);
+    $options = absolute_paths($given, $here) + $options;
+    if (!is_dir($options['dir'])) usage_error("The directory {$options['dir']} does not exist");
 
     foreach (['max-head', 'max-body'] as $name) {
         if (!preg_match('/^(\d+)([KMG]?)$/i', $options[$name], $m)) usage_error("--$name wants a size like 512K or 16M");
@@ -72,7 +140,8 @@ function read_options(array $args): array
     if (!preg_match('/^[0-7]{3,4}$/', $options['socket-mode'])) usage_error('--socket-mode wants an octal mode like 0660');
 
     if ($options['listen'] === '') $options['listen'] = '127.0.0.1:' . $options['port'];
-    if ($options['app'] === '') $options['app'] = is_file('App.php') ? getcwd() . '/App.php' : __DIR__ . '/App.php';
+    if ($options['app'] === '') $options['app'] = is_file("{$options['dir']}/App.php") ? "{$options['dir']}/App.php" : __DIR__ . '/App.php';
+    if (!is_file($options['app'])) usage_error("The application file {$options['app']} does not exist");
     $options['trusted-proxies'] = array_filter(array_map('trim', explode(',', $options['trusted-proxies'])));
 
     return $options;
@@ -90,6 +159,7 @@ if (($args[0] ?? '') === '--pool') {
     require __DIR__ . '/src/Worker.php';
     require __DIR__ . '/src/Pool.php';
     $options = read_options(array_slice($args, 1));
+    chdir($options['dir']);
 
     Worker::$self = (new Pool($options))->run();
     Worker::$self->prepare();

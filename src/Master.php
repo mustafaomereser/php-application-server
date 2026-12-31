@@ -31,6 +31,7 @@ final class Master
         pcntl_signal(SIGCHLD, function () {}); // only to wake up the select below
 
         server_log("Listening on {$this->options['listen']} (workers: {$this->options['workers']}, max requests: {$this->options['max-requests']})");
+        if ($this->options['pid-file'] !== '') file_put_contents($this->options['pid-file'], getmypid() . "\n");
         $this->startPool();
 
         while (true) {
@@ -57,6 +58,7 @@ final class Master
         }
 
         if ($path = $this->socketPath()) @unlink($path);
+        if ($this->options['pid-file'] !== '') @unlink($this->options['pid-file']);
         server_log('Stopped');
     }
 
@@ -91,7 +93,7 @@ final class Master
     private function startPool(): void
     {
         $script  = $this->argv[0][0] === '/' ? $this->argv[0] : getcwd() . '/' . $this->argv[0];
-        $command = [PHP_BINARY, ...$this->phpFlags(), $script, '--pool', ...array_slice($this->argv, 1)];
+        $command = [PHP_BINARY, ...$this->configFlags(), ...$this->phpFlags(), $script, '--pool', ...array_slice($this->argv, 1)];
 
         // stdin: closes when this process stops the pool, or dies. 3: the listener. 4: the pool reports here.
         $process = proc_open($command, [0 => ['pipe', 'r'], 3 => $this->listener, 4 => ['pipe', 'w']], $pipes);
@@ -110,6 +112,21 @@ final class Master
             'deadline' => microtime(true) + self::START_TIMEOUT,
         ];
         $this->startAt = microtime(true) + 1; // the earliest time for another one if this one dies
+    }
+
+    /** "php" of server.json. Read again for every reload; the pool reads the rest of the file itself. */
+    private function configFlags(): array
+    {
+        if ($this->options['config'] !== null) {
+            try {
+                $this->options['php'] = read_config($this->options['config'])['php'];
+            } catch (RuntimeException $e) {
+                server_log($e->getMessage());
+            }
+        }
+        $flags = [];
+        foreach ($this->options['php'] as $name => $value) array_push($flags, '-d', "$name=$value");
+        return $flags;
     }
 
     /** The -d and -c flags this process was started with; PHP does not expose them. */

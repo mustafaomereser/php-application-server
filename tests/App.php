@@ -24,7 +24,7 @@ class App
                 for ($end = microtime(true) + $req->query['ms'] / 1000; ($left = $end - microtime(true)) > 0;) usleep((int) ($left * 1e6));
                 return $this->answer('slept', $keepAlive);
             case '/info':
-                return $this->answer(json_encode(['pid' => getmypid(), 'bornIn' => $this->bornIn, 'version' => $this->version, 'memory' => memory_get_usage()]), $keepAlive);
+                return $this->answer(json_encode(['pid' => getmypid(), 'bornIn' => $this->bornIn, 'version' => $this->version, 'memory' => memory_get_usage(), 'limit' => ini_get('memory_limit'), 'dir' => getcwd()]), $keepAlive);
             case '/echo':
                 $files = $_FILES;
                 array_walk_recursive($files, function (&$value, $key) { if (is_string($value) && str_contains($value, 'php_upload_')) $value = file_get_contents($value); });
