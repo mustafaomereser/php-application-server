@@ -117,12 +117,14 @@ command -v nginx > /dev/null || PACKAGES+=(nginx)
 command -v certbot > /dev/null || PACKAGES+=(certbot)
 if [ ${#PACKAGES[@]} -gt 0 ]; then
     sudo apt-get update
-    sudo apt-get install -y "${PACKAGES[@]}"
+    # The packages ask nothing (time zone, services to restart).
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${PACKAGES[@]}"
 fi
 PHP_BIN=$(command -v php)
+php -r 'exit(PHP_VERSION_ID < 80200 ? 1 : 0);' || { echo "PHP 8.2 or higher is needed, this is $(php -r 'echo PHP_VERSION;')."; exit 1; }
 # A package of its own up to PHP 8.4, part of PHP after that.
 if ! php -m | grep -q 'Zend OPcache'; then
-    sudo apt-get install -y "php$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')-opcache"
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "php$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')-opcache"
 fi
 for extension in pcntl posix sockets; do
     php -m | grep -qx "$extension" || { echo "PHP needs the extension $extension."; exit 1; }
@@ -141,6 +143,17 @@ if command -v systemctl > /dev/null; then
     sudo systemctl daemon-reload
     sudo systemctl enable "$APP_NAME"
     sudo systemctl restart "$APP_NAME"
+    # Ready when it says so in its log; an application with an error never does.
+    START=$(systemctl show -P InvocationID "$APP_NAME")
+    for try in {1..15}; do
+        sudo journalctl "_SYSTEMD_INVOCATION_ID=$START" -o cat --no-pager | grep -q 'Workers ready' && break
+        if [ "$try" = 15 ]; then
+            sudo journalctl -u "$APP_NAME" -n 15 --no-pager
+            echo "The server does not start, see the log above."
+            exit 1
+        fi
+        sleep 1
+    done
 else
     echo "systemd not found. Start the server yourself, listening on unix:/run/$APP_NAME/app.sock"
 fi
