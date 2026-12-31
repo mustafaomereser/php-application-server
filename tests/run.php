@@ -596,6 +596,134 @@ test('a request that takes too long loses its worker, the others do not', functi
     same([200, 200], [$server->get('/info')->status, $server->get('/sleep?ms=700')->status], 'answers afterwards');
 });
 
+test('a response in parts arrives part by part', function () {
+    $server = new Server(1);
+    $socket = $server->connect();
+    $start  = microtime(true);
+    send($socket, '/parts?n=3&ms=400');
+    stream_set_blocking($socket, true);
+    $line = '';
+    while ($line !== "part 1\n") $line = fgets($socket);
+    check(microtime(true) - $start < 0.3, 'the first part does not wait for the rest', microtime(true) - $start);
+    for ($rest = ''; !str_contains($rest, "\r\n0\r\n\r\n");) $rest .= fgets($socket);
+    same("\r\n7\r\npart 2\n\r\n7\r\npart 3\n\r\n0\r\n\r\n", $rest, 'the other chunks');
+    send($socket, '/info'); // the connection can go on
+    same(200, receive($socket)->status, 'the next request');
+
+    $old = $server->raw("GET /parts HTTP/1.0\r\nHost: x\r\n\r\n");
+    check(!stripos($old->head, 'chunked') && str_contains($old->head, 'Connection: close'), 'HTTP/1.0 knows no chunks', $old->head);
+    same('', $server->get('/parts', method: 'HEAD')->body, 'HEAD');
+
+    $sized = $server->get('/parts?length=21');
+    same(["part 1\npart 2\npart 3\n", false], [$sized->body, (bool) stripos($sized->head, 'chunked')], 'with a length');
+    same("part 1\npart", $server->get('/parts?length=11')->body, 'not more than it said');
+});
+
+test('a response in parts that fails can be told from a complete one', function () {
+    $server = new Server(1);
+    same(500, $server->get('/parts?early=1')->status, 'before the head');
+    foreach (['throw', 'exit'] as $how) {
+        $socket = $server->connect();
+        send($socket, "/parts?$how=1");
+        stream_set_timeout($socket, 3);
+        $all = stream_get_contents($socket);
+        check(str_contains($all, 'part 1') && !str_contains($all, "\r\n0\r\n") && !str_contains($all, '500'), "$how: closed without an end", $all);
+        same(200, $server->get('/info')->status, "after $how");
+    }
+    $socket = $server->connect();
+    send($socket, '/parts?length=5000'); // promises more than it has
+    stream_set_timeout($socket, 3);
+    check(str_ends_with(stream_get_contents($socket), "part 3\n"), 'too short: closed');
+});
+
+test('a big response in parts needs the memory of one part', function () {
+    $server = new Server(1);
+    $pid    = $server->get('/info')->json['pid'];
+    $socket = $server->connect();
+    send($socket, '/parts?n=300&kb=1024', ['Connection: close']);
+    $got = 0;
+    while (!feof($socket)) $got += strlen((string) fread($socket, 1 << 20));
+    check($got > 300 << 20, 'all of it', $got);
+    preg_match('/VmHWM:\s+(\d+)/', file_get_contents("/proc/$pid/status"), $m);
+    check($m[1] < 80 * 1024, 'MB at most', $m[1] / 1024);
+});
+
+test('a client that leaves ends its response, unless the application wants to go on', function () {
+    $server = new Server(1);
+    foreach (['' => false, '&stay=1' => true] as $how => $goesOn) {
+        @unlink("$server->dir/mark");
+        $socket = $server->connect();
+        send($socket, "/parts?n=10&ms=100&mark=mark$how");
+        usleep(250_000);
+        fclose($socket);
+        same(200, $server->get('/info', timeout: 5)->status, 'the worker is free again');
+        same($goesOn, is_file("$server->dir/mark"), "to the end$how");
+    }
+});
+
+test('a response in parts that gets on is not a page that hangs', function () {
+    $server = new Server(3, extra: ['--request-timeout=1', '--stop-timeout=1']);
+    $socket = $server->connect();
+    send($socket, '/parts?n=9&ms=500', ['Connection: close']);
+    $hangs = $server->connect();
+    send($hangs, '/parts?n=2&ms=8000', ['Connection: close']);
+    usleep(300_000);
+    posix_kill($server->pid, SIGHUP); // it waits for them too
+    foreach ([$socket, $hangs] as $one) stream_set_timeout($one, 8);
+    check(str_contains(stream_get_contents($socket), 'part 9'), '4.5 s, in steps');
+    check(!str_contains(stream_get_contents($hangs), 'part 2'), 'the other one is ended');
+});
+
+test('--status tells what the workers do', function () {
+    global $server;
+    $script = $server;
+    $one    = new Server(3, extra: ['--request-timeout=20', '--pid-file=pid']);
+    $ask    = function () use ($script, $one) {
+        exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($script) . " --status --pid-file=$one->dir/pid 2>&1", $lines, $code);
+        return [implode("\n", $lines), $code];
+    };
+    $sockets = [$one->connect(), $one->connect()];
+    send($sockets[0], '/sleep?ms=2500');
+    send($sockets[1], '/slow?ms=2500&limit=0&x=' . "\xff");
+    usleep(400_000);
+    [$text, $code] = $ask();
+    same(0, $code, 'exit code');
+    check(str_contains($text, 'Workers: 3, 2 at work'), 'the numbers', $text);
+    check(preg_match('/0\.\d s  GET \/sleep\?ms=2500$/m', $text) === 1, 'a request and its time', $text);
+    check(str_contains($text, '(no limit)') && !str_contains($text, "\xff"), 'its own limit, and nothing for the terminal', $text);
+    foreach ($sockets as $socket) receive($socket, 5);
+    check(str_contains($ask()[0], '0 at work'), 'afterwards');
+    posix_kill($one->pid, SIGTERM);
+    for ($i = 0; $i < 60 && $one->running(); $i++) usleep(50_000);
+    same(1, $ask()[1], 'when it has ended');
+});
+
+test('a server that was killed can be started again at once', function () {
+    global $server;
+    $dir   = (new Server(1))->dir;
+    $probe = stream_socket_server('tcp://127.0.0.1:0');
+    $tcp   = stream_socket_get_name($probe, false);
+    fclose($probe);
+    foreach (["unix:$dir/again.sock", $tcp] as $listen) {
+        $start = fn() => proc_open([PHP_BINARY, $server, '--app=' . __DIR__ . '/App.php', "--listen=$listen", '--workers=2'], [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, $dir);
+        $open  = fn() => @stream_socket_client(str_starts_with($listen, 'unix:') ? 'unix://' . substr($listen, 5) : "tcp://$listen", $errno, $error, 2);
+        $first = $start();
+        for ($i = 0; $i < 60 && !($busy = $open()); $i++) usleep(50_000);
+        send($busy, '/sleep?ms=2500');
+        usleep(300_000);
+        proc_terminate($first, SIGKILL);
+        $second = $start();
+        usleep(900_000);
+        check(proc_get_status($second)['running'], "the second one runs on $listen");
+        $socket = $open();
+        send($socket, '/info');
+        same(200, receive($socket)->status, 'and answers');
+        same('slept', receive($busy, 4)->body, 'the request of the first one still ends');
+        proc_terminate($second, SIGTERM);
+        proc_close($second);
+    }
+});
+
 test('AppServer::timeout(): a request sets its own limit, and only its own', function () {
     $server = new Server(4, extra: ['--request-timeout=1']);
     $took   = parallel(3, fn($i) => $server->get(['/slow?ms=3500&limit=0', '/slow?ms=2500&limit=6', '/slow?ms=2000&limit=0&then=default&more=5000'][$i], timeout: 9)->body);
@@ -725,6 +853,15 @@ test('16 SIGHUP under load: new code, no failed request', function () {
     same(0, array_sum(array_column($results, 1)), 'failed of ' . array_sum(array_column($results, 0)) . ' requests');
     same('four', $server->get('/info')->json['version'], 'version after');
     same(0, substr_count($server->log(), 'died'), 'dead workers');
+});
+
+test('16 a file written right before a reload is cached', function () {
+    $server = new Server(1, 200, [], ['-d', 'opcache.enable=1', '-d', 'opcache.enable_cli=1', '-d', 'opcache.validate_timestamps=0']);
+    same('true', $server->get('/cached')->body, 'after the start');
+    $server->version('new');
+    posix_kill($server->pid, SIGHUP);
+    usleep(700_000);
+    same(['new', 'true'], [$server->get('/info')->json['version'], $server->get('/cached')->body], 'after the reload');
 });
 
 test('16 a reload to broken code keeps the old workers', function () {

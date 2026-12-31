@@ -12,7 +12,7 @@ final class Pool
     /** Parts of the memory that stay free: none are started below the first, and some let go below the second. */
     private const KEEP_FREE = 0.15;
     private const TOO_FULL  = 0.05;
-    /** What a worker is doing: "<until when> <seconds> <1: its own limit> <request>", or "0". */
+    /** What a worker is doing: "<until when> <seconds> <1: its own limit> <since when> <request>", or "0 <requests so far>". */
     private const RECORD = 256;
 
     private $listener;
@@ -105,6 +105,9 @@ final class Pool
             $this->endLate();
         }
 
+        // Killed, and perhaps started again already: free the address. Requests that run go on, but the workers would hold it until then.
+        if (!$stop) @stream_socket_shutdown($this->listener, STREAM_SHUT_RDWR);
+
         $this->stop($master);
         exit(0);
     }
@@ -112,7 +115,7 @@ final class Pool
     private function fork(int $number, object $slot): ?Worker
     {
         $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
-        [$slot->record, $log] = self::record();
+        [$slot->record, $log] = $this->record();
         $pid = $pair ? pcntl_fork() : -1;
         if ($pid === -1) {
             server_log('fork failed, trying again');
@@ -158,7 +161,7 @@ final class Pool
     }
 
     /** A file for one worker, opened to read and to write. It has no name any more: nothing is left behind, and nobody can delete it. */
-    private static function record(): array
+    private function record(): array
     {
         foreach (['/dev/shm', sys_get_temp_dir()] as $dir) {
             if (!is_writable($dir) || !$path = @tempnam($dir, 'app-server-')) continue;
@@ -168,7 +171,7 @@ final class Pool
             if (!$read || !$write) continue;
             stream_set_read_buffer($read, 0);
             stream_set_write_buffer($write, 0);
-            if (@fwrite($write, str_repeat(' ', self::RECORD)) !== self::RECORD) continue; // the disk is full
+            if (@fwrite($write, str_pad($this->options['request-timeout'] > 0 ? '0 0' : '', self::RECORD)) !== self::RECORD) continue; // the disk is full
             return [$read, $write];
         }
         server_log('No temporary file can be written, so there is no time limit for the requests of this worker');
@@ -180,8 +183,8 @@ final class Pool
     {
         if (!is_resource($slot->record)) return null;
         fseek($slot->record, 0);
-        $parts = explode(' ', trim((string) fread($slot->record, self::RECORD)), 4);
-        return count($parts) === 4 ? [(float) $parts[0], (int) $parts[1], $parts[2] === '1', $parts[3]] : null;
+        $parts = explode(' ', trim((string) fread($slot->record, self::RECORD)), 5);
+        return count($parts) === 5 ? [(float) $parts[0], (int) $parts[1], $parts[2] === '1', $parts[4]] : null;
     }
 
     /** Kills the workers whose request takes too long. They cannot do it: PHP does not get to it while it waits for a database. */

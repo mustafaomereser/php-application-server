@@ -34,7 +34,7 @@ A small application server in plain PHP. Your application is constructed once pe
 class App
 {
     public function __construct() {}                                    // once per worker: load the framework, connect to the database
-    public function handle(object $req, bool $keepAlive): string {}     // returns the whole HTTP response, status line included
+    public function handle(object $req, bool $keepAlive): string|iterable {}     // the whole HTTP response, status line included, or its parts
     public function reset(): void {}                                    // after every request: forget everything about it
 }
 ```
@@ -129,6 +129,22 @@ AppServer::timeout('default');  // the normal limit again, counted from here
 - **Recommended:** let only a few of them run at once, half of the workers at most. Each one holds a worker, and when all are taken the whole site waits. The server does not enforce this.
 - nginx gives up after 60 seconds and shows `504`; the work goes on, but nobody sees the answer. Raise `proxy_read_timeout` for that address, or answer at once and show the result later.
 - With PHP-FPM the same line calls `set_time_limit()`, as long as the package is installed with Composer.
+
+**A response in parts:** a string is held in memory as a whole. For a big file, or to show progress, let `handle()` return a generator. The first part is the complete head, each part is with the client before the next one is made:
+```php
+private function download(string $path): Generator
+{
+    yield "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " . filesize($path) . "\r\n\r\n";
+    for ($file = fopen($path, 'rb'); !feof($file);) yield fread($file, 262144);
+}
+```
+- Without `Content-Length` the parts are sent as chunks (HTTP/1.1). nginx collects them before it passes them on; for progress add the header `X-Accel-Buffering: no`.
+- As long as parts arrive, `request-timeout` starts again, and a reload waits.
+- If the client leaves, the generator ends and its `finally` runs. With `ignore_user_abort(true)` it goes on to the end.
+- An exception after the first part cuts the response short and closes the connection, so the client can tell.
+- The worker is busy until the last part. An ordinary response takes the same way as before and costs nothing more.
+
+**What is going on:** `php server.php --status` lists the servers of this machine with every worker: memory, requests so far, and the request it works on with its time, the longest first. Run it as the user of the server or as root; the requests are known when `request-timeout` is set.
 
 **How many workers:** measured on 4 cores with 64 connections. A page that only computes gains little above 1 to 2 workers per core (72,000 requests/s with 4 workers, 79,600 with 6, no more after that). A page with a MySQL query, the database running on other cores, went from 16,300 requests/s with 4 workers to 35,000 with 16, and not higher with 32. Pages that wait for other services need more, about as many as are waiting at the same time. Every worker holds its own copy of the application and its own database connection.
 
@@ -242,7 +258,6 @@ Leave `proxy_buffering` and `proxy_request_buffering` on, which is the default: 
 
 ### Not supported
 - TLS, HTTP/2, WebSocket, static files: that is nginx's part
-- Streaming: a response is one string and is held in memory
 - `move_uploaded_file()` and `is_uploaded_file()`: PHP does not know these uploads. Use `rename()` or `copy()` with `tmp_name`
 - Background programs started with `exec()` inherit the listening socket. Over TCP the port stays in use until they end
 
@@ -254,7 +269,7 @@ Leave `proxy_buffering` and `proxy_request_buffering` on, which is the default: 
 
 ### Tests and debugging
 ```bash
-php tests/run.php                   # all tests, about 75 seconds, Linux only
+php tests/run.php                   # all tests, about 90 seconds, Linux only
 php tests/run.php --filter=reload
 
 curl -i http://127.0.0.1:8080/
@@ -296,7 +311,7 @@ Düz PHP ile yazılmış küçük bir uygulama sunucusu. Uygulamanız her worker
 class App
 {
     public function __construct() {}                                    // worker başına bir kez: framework'ü yükle, veritabanına bağlan
-    public function handle(object $req, bool $keepAlive): string {}     // durum satırı dahil HTTP cevabının tamamını döndürür
+    public function handle(object $req, bool $keepAlive): string|iterable {}     // durum satırı dahil HTTP cevabının tamamı ya da parçaları
     public function reset(): void {}                                    // her istekten sonra: o istekle ilgili her şeyi unut
 }
 ```
@@ -392,6 +407,15 @@ AppServer::timeout('default');  // yine normal sınır, buradan itibaren sayıl�
 - nginx 60 saniye sonra vazgeçip `504` gösterir; iş sürer ama cevabı kimse görmez. O adres için `proxy_read_timeout`'u artırın ya da hemen cevap verip sonucu sonra gösterin.
 - PHP-FPM'de aynı satır `set_time_limit()` çağırır, paket Composer ile kuruluysa.
 
+**Parça parça cevap:** metin olarak dönen cevap tümüyle bellekte tutulur. Büyük dosya veya canlı ilerleme için `handle()` bir generator döndürsün (örnek İngilizce bölümde). İlk parça header'ların tamamıdır; her parça, sonraki üretilmeden önce istemciye ulaşır.
+- `Content-Length` yoksa parçalar chunk olarak gider (HTTP/1.1). nginx bunları biriktirip gönderir; ilerleme göstermek için `X-Accel-Buffering: no` header'ı ekleyin.
+- Parçalar geldikçe `request-timeout` baştan başlar, yenileme de bekler.
+- İstemci ayrılırsa generator biter ve `finally` bloğu çalışır. `ignore_user_abort(true)` ile sonuna kadar sürer.
+- İlk parçadan sonraki exception cevabı yarıda keser ve bağlantıyı kapatır, istemci bunu anlar.
+- Worker son parçaya kadar meşguldür. Normal cevabın yolu değişmez, ek maliyeti yoktur.
+
+**Ne oluyor:** `php server.php --status` bu makinedeki sunucuları ve her worker'ı listeler: bellek, o ana kadarki istek sayısı, üzerinde çalıştığı istek ve süresi, en uzunu üstte. Sunucunun kullanıcısıyla veya root olarak çalıştırın; istekler `request-timeout` verildiyse bilinir.
+
 **Kaç worker:** 4 çekirdekte, 64 bağlantıyla ölçüldü. Yalnız hesap yapan bir sayfa çekirdek başına 1-2 worker'dan sonra az kazanır (4 worker ile saniyede 72.000 istek, 6 ile 79.600, sonrasında artış yok). MySQL sorgusu yapan bir sayfa, veritabanı başka çekirdeklerdeyken, 4 worker ile 16.300'den 16 worker ile 35.000'e çıktı, 32 ile artmadı. Başka servisleri bekleyen sayfalar daha fazlasını ister: aynı anda bekleyen istek sayısı kadar. Her worker uygulamanın kendi kopyasını ve kendi veritabanı bağlantısını tutar.
 
 **Yavaş sayfalar, `max-workers`:** worker'ların çoğu yalnız beklediği halde bağlantılar kuyrukta kalıyorsa, saniyenin onda biri kadar sürede mevcut sayının yarısı kadar yeni worker açılır; bu, `max-workers`'a kadar sürer. Worker'lar hesap yapıyorsa sınır CPU'dur, yenisi açılmaz. 10 saniye boyunca bekleyen bağlantı olmazsa saniyede birkaç tanesi kapanır. 100 ms bekleyen bir sayfa ve 1.000 istemciyle ölçüldü: 64 worker ile saniyede 624 istek, `max-workers` 512 ile 4.990; bellek 108 MB yerine 680 MB. Tek çekirdekte MySQL'e yazma, 4 worker ve `max-workers` 32 ile 1.435'ten 2.500'e çıktı.
@@ -445,7 +469,6 @@ systemd birimi ve nginx ayarı İngilizce bölümdeki **Manual production setup*
 
 ### Desteklenmeyenler
 - TLS, HTTP/2, WebSocket, statik dosya: bunlar nginx'in işi
-- Akış (streaming): cevap tek bir metindir ve bellekte tutulur
 - `move_uploaded_file()` ve `is_uploaded_file()`: PHP bu yüklemeleri tanımaz. `tmp_name` ile `rename()` veya `copy()` kullanın
 - `exec()` ile başlatılan arka plan programları dinleme soketini devralır. TCP'de onlar bitene kadar port dolu kalır
 
@@ -457,7 +480,7 @@ systemd birimi ve nginx ayarı İngilizce bölümdeki **Manual production setup*
 
 ### Test ve hata ayıklama
 ```bash
-php tests/run.php                   # bütün testler, yaklaşık 75 saniye, yalnız Linux
+php tests/run.php                   # bütün testler, yaklaşık 90 saniye, yalnız Linux
 php tests/run.php --filter=reload
 
 curl -i http://127.0.0.1:8080/

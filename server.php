@@ -171,6 +171,15 @@ if (($args[0] ?? '') === '--pool') {
     // In the worker, so a reload gets the new code. In the global scope, because the file may define global variables.
     require $options['app'];
     Worker::$self->run();
+} elseif (($args[0] ?? '') === '--status') {
+    require __DIR__ . '/src/Status.php';
+    $file = isset($args[1]) ? read_options(array_slice($args, 1))['pid-file'] : '';
+    $pid  = $file === '' ? 0 : (int) @file_get_contents($file);
+    if ($file !== '' && $pid < 1) {
+        echo "No server is running, there is no $file.\n";
+        exit(1);
+    }
+    exit(Status::show($pid));
 } elseif (($args[0] ?? '') === '--try') {
     // Before a reload: whether this file, the others and server.json can be read.
     foreach (['Http', 'AppServer', 'Worker', 'Pool'] as $class) require __DIR__ . "/src/$class.php";

@@ -156,13 +156,18 @@ final class Master
         $path = $this->socketPath();
         if ($path !== null && file_exists($path)) {
             if (filetype($path) !== 'socket') usage_error("$path exists and is not a socket");
-            if (@stream_socket_client("unix://$path", $errno, $error, 1)) usage_error("Another server is listening on $path");
-            unlink($path); // left behind by a server that was killed
+            for ($i = 0; $i < 15 && $used = @stream_socket_client("unix://$path", $errno, $error, 1); $i++) usleep(100_000); // the workers of one that was killed
+            if ($used) usage_error("Another server is listening on $path");
+            @unlink($path); // left behind by a server that was killed
         }
 
         $umask          = umask(0777 & ~octdec($this->options['socket-mode']));
         $context        = stream_context_create(['socket' => ['backlog' => $this->options['backlog']]]);
-        $this->listener = @stream_socket_server($path !== null ? "unix://$path" : "tcp://{$this->options['listen']}", $errno, $error, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $context);
+        for ($i = 0; $i < 15; $i++) {
+            $this->listener = @stream_socket_server($path !== null ? "unix://$path" : "tcp://{$this->options['listen']}", $errno, $error, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $context);
+            if ($this->listener || !str_contains($error, posix_strerror(SOCKET_EADDRINUSE))) break; // $errno stays 0
+            usleep(100_000);
+        }
         umask($umask);
         if (!$this->listener) {
             fwrite(STDERR, "Cannot listen on {$this->options['listen']}: $error\n");
@@ -177,7 +182,9 @@ final class Master
     private function startPool(): void
     {
         $script  = $this->argv[0][0] === '/' ? $this->argv[0] : getcwd() . '/' . $this->argv[0];
-        $command = [PHP_BINARY, ...$this->configFlags(), ...$this->phpFlags(), $script, '--pool', ...array_slice($this->argv, 1)];
+        // opcache leaves out files younger than two seconds, and takes the start of the process for the time: what a deploy
+        // has written right before the reload would never be cached, and compiled again by every request that includes it.
+        $command = [PHP_BINARY, '-d', 'opcache.file_update_protection=0', ...$this->configFlags(), ...$this->phpFlags(), $script, '--pool', ...array_slice($this->argv, 1)];
 
         // stdin: closes when this process dies, or on exec(). 3: the listener. 4: the pool reports here.
         $process = proc_open($command, [0 => ['pipe', 'r'], 3 => $this->listener, 4 => ['pipe', 'w']], $pipes);

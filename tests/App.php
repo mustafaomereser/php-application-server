@@ -16,7 +16,7 @@ class App
         $this->version = require 'version.php';
     }
 
-    public function handle(object $req, bool $keepAlive): string
+    public function handle(object $req, bool $keepAlive): string|iterable
     {
         $this->calls++;
         switch ($req->uri) {
@@ -29,6 +29,11 @@ class App
                 if (isset($req->query['then'])) AppServer::timeout($req->query['then']);
                 usleep((int) ($req->query['more'] ?? 0) * 1000);
                 return $this->answer('slow', $keepAlive);
+            case '/parts':
+                return $this->parts($req);
+            case '/cached':
+                include 'version.php';
+                return $this->answer(json_encode(opcache_is_script_cached(realpath('version.php'))), $keepAlive);
             case '/burn':
                 for ($end = microtime(true) + $req->query['ms'] / 1000; microtime(true) < $end;) md5('x');
                 return $this->answer('burned', $keepAlive);
@@ -74,6 +79,26 @@ class App
     private function answer(string $body, bool $keepAlive, int $status = 200): string
     {
         return "HTTP/1.1 $status X\r\nContent-Type: text/plain\r\nConnection: " . ($keepAlive ? 'keep-alive' : 'close') . "\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body";
+    }
+
+    private function parts(object $req): Generator
+    {
+        $q = $req->query;
+        if (isset($q['early'])) throw new RuntimeException('before the head');
+        yield "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\n" . (isset($q['length']) ? "Content-Length: $q[length]\r\n" : '') . "\r\n";
+        try {
+            for ($i = 1; $i <= (int) ($q['n'] ?? 3); $i++) {
+                yield isset($q['kb']) ? str_repeat(chr(64 + $i % 26), $q['kb'] * 1024) : "part $i\n";
+                if (isset($q['throw'])) throw new RuntimeException('after the head');
+                if (isset($q['exit'])) exit;
+                if (isset($q['stay'])) ignore_user_abort(true);
+                usleep((int) ($q['ms'] ?? 0) * 1000);
+            }
+            if (isset($q['mark'])) touch($q['mark']);
+        } finally {
+            ignore_user_abort(false);
+            file_put_contents('ended', "$i");
+        }
     }
 
     public function reset(): void
