@@ -9,6 +9,7 @@ final class Connection
     public bool $close     = false; // close once $out is sent
     public bool $drain     = false; // answered early: throw away what the client is still sending
     public bool $continued = false; // "100 Continue" went out
+    public bool $fresh     = true;  // nothing has arrived yet
     public float $deadline = 0;
 
     public function __construct(public Socket $socket, public string $peer, public bool $trusted)
@@ -35,6 +36,7 @@ final class Worker
     private const MAX_CONNECTIONS = 200; // select() can watch 1024 descriptors
     private const DRAIN_SECONDS   = 2;
     private const FINISH_SECONDS  = 5;   // for half received requests when the worker ends
+    private const FRESH_SECONDS   = 1;   // for the first bytes of a new connection when the worker ends
 
     /** The worker this process is. */
     public static self $self;
@@ -188,6 +190,7 @@ final class Worker
             $this->close($connection);
             return false;
         }
+        $connection->fresh = false;
         if ($connection->drain) return true;
 
         if ($connection === $this->idle) {
@@ -404,7 +407,9 @@ final class Worker
         $this->endsAt = microtime(true) + self::FINISH_SECONDS;
         @fwrite($this->reports, 'leaving ' . getmypid() . "\n");
         foreach ($this->connections as $connection) {
-            if ($connection->in === '' && $connection->out === '' && !$connection->head && !$connection->drain) $this->close($connection);
+            // Its request may be on the way, and closing now would lose it. An idle one had its answer.
+            if ($connection->fresh) $connection->deadline = min($connection->deadline, microtime(true) + self::FRESH_SECONDS);
+            elseif ($connection->in === '' && $connection->out === '' && !$connection->head && !$connection->drain) $this->close($connection);
         }
     }
 

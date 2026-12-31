@@ -316,6 +316,23 @@ function multipart(array $parts): string
     return implode('', array_map(fn($part) => "--XyZ\r\nContent-Disposition: form-data; $part[0]\r\n" . (isset($part[2]) ? "Content-Type: $part[2]\r\n" : '') . "\r\n$part[1]\r\n", $parts)) . "--XyZ--\r\n";
 }
 
+test('6 a worker that ends still answers a connection it has accepted', function () {
+    $server = new Server(1, 1);
+    $early  = $server->connect();
+    usleep(100_000); // accepted, and nothing sent yet
+    same(200, $server->get('/info')->status, 'the last request of the worker');
+    usleep(100_000);
+    send($early, '/info', ['Connection: close']);
+    same(200, receive($early)->status, 'status of the early connection');
+
+    $silent = $server->connect();
+    usleep(100_000);
+    $server->get('/info');
+    $start = microtime(true);
+    receive($silent, 4);
+    check(microtime(true) - $start < 2, 'a silent connection does not hold the worker');
+});
+
 test('7 multipart keeps every byte of a file', function () {
     $server = new Server(1);
     foreach (["abc\n\n", "\r\n", "", "\r\n--Xy", "a--XyZb", random_bytes(200000) . "\r\n\r\n"] as $content) {
