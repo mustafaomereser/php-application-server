@@ -1,0 +1,434 @@
+<?php
+
+final class Connection
+{
+    public string $in      = '';    // received and not used yet
+    public string $out     = '';    // not sent yet
+    public int $sent       = 0;     // how much of $out is gone
+    public ?object $head   = null;  // the parsed head while the body is still arriving
+    public bool $close     = false; // close once $out is sent
+    public bool $drain     = false; // answered early: throw away what the client is still sending
+    public bool $continued = false; // "100 Continue" went out
+    public float $deadline = 0;
+
+    public function __construct(public Socket $socket, public string $peer, public bool $trusted)
+    {
+    }
+}
+
+/**
+ * Serves one request at a time and takes a new connection only when it is free. All workers wait on
+ * the same listening socket, so a request always goes to a worker that has nothing to do.
+ *
+ * What waits for the client and not for PHP (half a request, a slow reader) stays in $connections
+ * and does not keep the worker from serving others.
+ */
+final class Worker
+{
+    /** A client usually writes right after connecting. Waiting this long for it keeps a fresh connection from being parked. */
+    private const FIRST_BYTES_US = 5000;
+    private const MAX_CONNECTIONS = 200; // select() can watch 1024 descriptors
+    private const DRAIN_SECONDS   = 2;
+    private const FINISH_SECONDS  = 5;   // for half received requests when the worker ends
+
+    /** The worker this process is. */
+    public static self $self;
+
+    private object $app;
+    private Socket $listener;
+    private Socket $stopSocket;
+    private int $port  = 80;
+    private bool $unix = false;
+    private int $outputLevel = 0;
+
+    /** @var array<int, Connection> */
+    private array $connections = [];
+    /** The one open connection without a request. Kept only until the worker has something else to do. */
+    private ?Connection $idle    = null;
+    private ?Connection $current = null;
+    private array $uploads       = [];
+    private bool $hadSession     = false;
+    private int $requests        = 0;
+    private int $maxRequests;
+    private bool $signalled = false;
+    private bool $ending    = false;
+    private float $endsAt   = 0;
+
+    /** The streams stay referenced here, their descriptors close with them. */
+    public function __construct(private array $options, private $listenerStream, private $stopStream, private $reports)
+    {
+        $this->listener   = socket_import_stream($listenerStream);
+        $this->stopSocket = socket_import_stream($stopStream);
+        socket_getsockname($this->listener, $address, $port);
+        $this->unix = $port === null;
+        $this->port = $port ?? 80;
+
+        // Not all workers should reach the limit in the same moment.
+        $this->maxRequests = $options['max-requests'] - random_int(0, intdiv($options['max-requests'], 10));
+    }
+
+    /** Before the application is loaded. */
+    public function prepare(): void
+    {
+        // The pool stops us through $stopSocket, because a signal would cut short a sleep() or a
+        // query wait in the application. These handlers are for signals from elsewhere (Ctrl-C, kill).
+        foreach ([SIGTERM, SIGINT] as $signal) pcntl_signal($signal, function () { $this->signalled = true; });
+        pcntl_signal(SIGCHLD, SIG_DFL);
+
+        register_shutdown_function($this->died(...));
+        $this->catchOutput();
+    }
+
+    public function run(): void
+    {
+        // Created here, after the fork: a database connection it opens belongs to this worker alone.
+        $this->app         = new App();
+        $this->outputLevel = ob_get_level();
+        // The application's error handler must not see the server's own warnings, some throw on them.
+        set_error_handler(null);
+        fwrite($this->reports, 'ready ' . getmypid() . "\n");
+
+        while (!$this->ending || $this->connections) $this->tick();
+    }
+
+    private function tick(): void
+    {
+        $read = $write = [];
+        if (!$this->ending) $read = ['stop' => $this->stopSocket, 'listener' => $this->listener];
+        foreach ($this->connections as $id => $connection) {
+            if ($connection->out !== '') $write[$id] = $connection->socket;
+            else $read[$id] = $connection->socket;
+        }
+
+        $none = null;
+        if (!@socket_select($read, $write, $none, 1)) $read = $write = [];
+        if (isset($read['stop']) || $this->signalled) $this->end();
+
+        foreach ($write as $id => $_) {
+            if (isset($this->connections[$id])) $this->send($this->connections[$id]);
+            if (isset($this->connections[$id])) $this->serve($this->connections[$id]); // what it sent after that request
+        }
+        foreach ($read as $id => $_) {
+            if (isset($this->connections[$id])) $this->receive($this->connections[$id]);
+        }
+        if ($this->connections) $this->closeLate();
+
+        if (isset($read['listener']) && !$this->ending) $this->accept();
+    }
+
+    private function accept(): void
+    {
+        if ($this->idle) {
+            // Another worker may be entirely free: let it go first, and do not drop our client for nothing.
+            $read = [$this->idle->socket];
+            $none = null;
+            if (@socket_select($read, $none, $none, 0, 1000)) return;
+        }
+
+        $socket = @socket_accept($this->listener);
+        if (!$socket) return; // another worker took it
+
+        if (count($this->connections) >= self::MAX_CONNECTIONS) $this->close(reset($this->connections));
+
+        $peer = '';
+        if (!$this->unix && !@socket_getpeername($socket, $peer)) return; // gone already
+        $connection           = new Connection($socket, $peer, is_trusted($peer, $this->options['trusted-proxies']));
+        $connection->deadline = microtime(true) + $this->options['read-timeout'];
+
+        $this->connections[spl_object_id($socket)] = $connection;
+        $this->receive($connection, true);
+    }
+
+    private function receive(Connection $connection, bool $fresh = false): void
+    {
+        $length = @socket_recv($connection->socket, $data, 65536, MSG_DONTWAIT);
+        if ($length === false && $fresh) {
+            $read = [$connection->socket];
+            $none = null;
+            if (!@socket_select($read, $none, $none, 0, self::FIRST_BYTES_US)) return;
+            $length = @socket_recv($connection->socket, $data, 65536, MSG_DONTWAIT);
+        }
+        if ($length === false && in_array(socket_last_error($connection->socket), [SOCKET_EAGAIN, SOCKET_EINTR], true)) {
+            socket_clear_error($connection->socket);
+            return;
+        }
+        if (!$length) {
+            $this->close($connection);
+            return;
+        }
+        if ($connection->drain) return;
+
+        if ($connection === $this->idle) {
+            $this->idle           = null;
+            $connection->deadline = microtime(true) + $this->options['read-timeout'];
+        }
+        if ($connection->head) $connection->deadline = microtime(true) + $this->options['read-timeout'];
+
+        $connection->in .= $data;
+        $this->serve($connection);
+    }
+
+    /** Answers every complete request in the buffer; a client may send several at once. */
+    private function serve(Connection $connection): void
+    {
+        try {
+            while ($connection->out === '' && !$connection->close && ($raw = $this->nextRequest($connection))) $this->answer($connection, $raw);
+        } catch (HttpError $e) {
+            $this->refuse($connection, $e->getCode());
+        }
+    }
+
+    /** Takes one complete request out of the buffer, or null when more has to arrive. */
+    private function nextRequest(Connection $connection): ?object
+    {
+        $head = $connection->head;
+        if (!$head) {
+            if ($connection->in === '') return null;
+            if ($connection->in[0] === "\r" || $connection->in[0] === "\n") $connection->in = ltrim($connection->in, "\r\n");
+
+            $end = strpos($connection->in, "\r\n\r\n");
+            if (($end === false ? strlen($connection->in) : $end) > $this->options['max-head']) throw new HttpError('head', 431);
+            if ($end === false) return null;
+
+            $head           = parse_head(substr($connection->in, 0, $end));
+            $connection->in = substr($connection->in, $end + 4);
+            if ($head->length > $this->options['max-body']) throw new HttpError('body', 413);
+
+            $connection->head     = $head;
+            $connection->deadline = microtime(true) + $this->options['read-timeout'];
+        }
+
+        if ($head->chunked) {
+            if (!read_chunks($connection->in, $head->body, $this->options['max-body'], $this->options['max-head'])) return $this->wantBody($connection);
+        } elseif ($head->length > 0) {
+            if (strlen($connection->in) < $head->length) return $this->wantBody($connection);
+            $head->body     = substr($connection->in, 0, $head->length);
+            $connection->in = substr($connection->in, $head->length);
+        }
+
+        $connection->head      = null;
+        $connection->continued = false;
+        return $head;
+    }
+
+    private function wantBody(Connection $connection): null
+    {
+        if (!$connection->continued && strcasecmp($connection->head->headers['expect'] ?? '', '100-continue') === 0) {
+            $connection->continued = true;
+            @socket_send($connection->socket, "HTTP/1.1 100 Continue\r\n\r\n", 25, MSG_DONTWAIT);
+        }
+        return null;
+    }
+
+    private function answer(Connection $connection, object $raw): void
+    {
+        $this->current = $connection;
+        if ($this->idle) $this->closeIdle();
+
+        $wanted    = strtolower($raw->headers['connection'] ?? '');
+        $keepAlive = $this->options['keep-alive'] > 0 && !$this->ending
+            && (str_contains($wanted, 'keep-alive') || ($raw->version === '1.1' && !str_contains($wanted, 'close')));
+
+        restore_error_handler(); // back to the one the application has set
+        try {
+            $request = build_request($raw, $connection->peer, $connection->trusted, $this->port, $this->uploads);
+            if ($this->hadSession) $this->takeSessionId();
+            if (isset($request->query['_close'])) $keepAlive = false;
+            $response = $this->app->handle($request, $keepAlive);
+        } catch (Throwable $e) {
+            server_log("$raw->method $raw->target: $e");
+            $response = plain_response(500);
+        } finally {
+            set_error_handler(null);
+        }
+
+        $this->requests++;
+        $last = $this->options['max-requests'] > 0 && $this->requests >= $this->maxRequests;
+        if ($keepAlive && ($last || $this->mustGo())) $keepAlive = false;
+
+        $connection->out     = $this->finish($response, $raw->method, $keepAlive);
+        $connection->close   = !$keepAlive;
+        $this->current       = null;
+        $this->send($connection);
+
+        $this->reset();
+        if ($last) $this->end();
+    }
+
+    /** An idle connection must not wait behind the request we are about to run. */
+    private function closeIdle(): void
+    {
+        $read = [$this->idle->socket];
+        $none = null;
+        if (@socket_select($read, $none, $none, 0)) $this->idle = null; // its next request is here already
+        else $this->close($this->idle);
+    }
+
+    /** Somebody waits for a free worker, or this one is told to stop: no time for an idle connection. */
+    private function mustGo(): bool
+    {
+        if ($this->signalled) return true;
+        $read = [$this->listener, $this->stopSocket];
+        $none = null;
+        return (bool) @socket_select($read, $none, $none, 0);
+    }
+
+    /** Makes the application's response fit the request. $keepAlive becomes false if the connection cannot stay open. */
+    private function finish(string $response, string $method, bool &$keepAlive): string
+    {
+        $end = strpos($response, "\r\n\r\n");
+        if ($end === false || !str_starts_with($response, 'HTTP/1.')) {
+            server_log('App::handle() did not return an HTTP response');
+            $keepAlive = false;
+            return plain_response(500);
+        }
+
+        $head   = substr($response, 0, $end);
+        $status = (int) substr($head, 9, 3);
+        $noBody = $method === 'HEAD' || $status === 204 || $status === 304;
+
+        if ($keepAlive) {
+            // Without a length only the end of the connection tells the client where the body ends.
+            if (stripos($head, "\r\nconnection: close") !== false) $keepAlive = false;
+            elseif (!$noBody && stripos($head, "\r\ncontent-length:") === false && stripos($head, "\r\ntransfer-encoding:") === false) $keepAlive = false;
+        }
+        if (!$keepAlive && stripos($head, "\r\nconnection: keep-alive") !== false) {
+            $head = preg_replace('/^(?:Connection|Keep-Alive):.*\r?\n?/mi', '', "$head\r\n") . 'Connection: close';
+            return $head . ($noBody ? "\r\n\r\n" : substr($response, $end));
+        }
+        return $noBody ? "$head\r\n\r\n" : $response;
+    }
+
+    private function send(Connection $connection): void
+    {
+        $total = strlen($connection->out);
+        while ($connection->sent < $total) {
+            // The slice is limited: with a slow reader, copying all of the rest every time would add up.
+            $part = $connection->sent === 0 && $total <= 1048576 ? $connection->out : substr($connection->out, $connection->sent, 1048576);
+            $sent = @socket_send($connection->socket, $part, strlen($part), MSG_DONTWAIT);
+            if ($sent === false) {
+                if (in_array(socket_last_error($connection->socket), [SOCKET_EAGAIN, SOCKET_EINTR], true)) {
+                    socket_clear_error($connection->socket);
+                    if ($connection->sent === 0) $connection->deadline = microtime(true) + $this->options['write-timeout'];
+                    return; // the rest goes out when the client has read some
+                }
+                $this->close($connection);
+                return;
+            }
+            $connection->sent    += $sent;
+            $connection->deadline = microtime(true) + $this->options['write-timeout'];
+        }
+        $connection->out  = '';
+        $connection->sent = 0;
+
+        if ($connection->drain) {
+            @socket_shutdown($connection->socket, 1);
+            $connection->deadline = microtime(true) + self::DRAIN_SECONDS;
+        } elseif ($connection->close) {
+            $this->close($connection);
+        } elseif ($connection->in === '') {
+            $this->idle           = $connection;
+            $connection->deadline = microtime(true) + $this->options['keep-alive'];
+        } else {
+            $connection->deadline = microtime(true) + $this->options['read-timeout'];
+        }
+    }
+
+    /** Answers without the application. Closing at once could destroy the answer while the client is still sending. */
+    private function refuse(Connection $connection, int $status): void
+    {
+        $connection->in    = '';
+        $connection->head  = null;
+        $connection->out   = plain_response($status);
+        $connection->drain = $connection->close = true;
+        $this->send($connection);
+    }
+
+    private function close(Connection $connection): void
+    {
+        unset($this->connections[spl_object_id($connection->socket)]);
+        if ($this->idle === $connection) $this->idle = null;
+        $connection->close = true;
+        socket_close($connection->socket);
+    }
+
+    private function closeLate(): void
+    {
+        $now = microtime(true);
+        foreach ($this->connections as $connection) {
+            if ($this->ending && $connection->out === '' && !$connection->drain && $now > $this->endsAt) $this->close($connection);
+            elseif ($now <= $connection->deadline) continue;
+            elseif ($connection->out === '' && !$connection->drain && ($connection->in !== '' || $connection->head)) $this->refuse($connection, 408);
+            else $this->close($connection);
+        }
+    }
+
+    /** No new connections from now on; run() returns when the ones with a request in progress are done. */
+    private function end(): void
+    {
+        if ($this->ending) return;
+        $this->ending = true;
+        $this->endsAt = microtime(true) + self::FINISH_SECONDS;
+        @fwrite($this->reports, 'leaving ' . getmypid() . "\n");
+        foreach ($this->connections as $connection) {
+            if ($connection->in === '' && $connection->out === '' && !$connection->head && !$connection->drain) $this->close($connection);
+        }
+    }
+
+    /** Nothing of a request may be left for the next one, which is somebody else's. */
+    private function reset(): void
+    {
+        foreach ($this->uploads as $path) if (is_file($path)) unlink($path);
+        $this->uploads = [];
+        $_GET = $_POST = $_FILES = $_COOKIE = $_REQUEST = $_SERVER = [];
+
+        restore_error_handler();
+        try {
+            $this->app->reset();
+        } catch (Throwable $e) {
+            // What is left in the application is unknown now, a new worker is the safe answer.
+            server_log("App::reset() failed, replacing this worker: $e");
+            $this->end();
+        } finally {
+            set_error_handler(null);
+        }
+
+        // PHP does this by itself at the end of a normal request.
+        if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+        if (session_id() !== '') {
+            session_id('');
+            $this->hadSession = true;
+        }
+        unset($_SESSION);
+        header_remove();
+        http_response_code(200);
+        while (ob_get_level() > $this->outputLevel) ob_end_clean(); // left open by an exception in a view
+        if (ob_get_level() === 0) $this->catchOutput();
+    }
+
+    /** session_start() looks at the cookie only until the first session of a process, later it keeps the id it has. */
+    private function takeSessionId(): void
+    {
+        $id = $_COOKIE[session_name()] ?? '';
+        session_id(is_string($id) && preg_match('/^[-,a-zA-Z0-9]{1,256}$/D', $id) ? $id : '');
+    }
+
+    /** What the application echoes outside of its own buffers goes to the log, see server_log(). */
+    private function catchOutput(): void
+    {
+        ob_start(function (string $output) {
+            if (trim($output) !== '') server_log('Output outside of the response: ' . trim($output));
+            return '';
+        }, 1);
+    }
+
+    /** Runs when the application called exit() or hit a fatal error. */
+    private function died(): void
+    {
+        if (!$this->current) return;
+        server_log("The application ended the worker during {$_SERVER['REQUEST_METHOD']} {$_SERVER['REQUEST_URI']}");
+        $response = plain_response(500);
+        @socket_send($this->current->socket, $response, strlen($response), MSG_DONTWAIT);
+        foreach ($this->uploads as $path) @unlink($path);
+    }
+}
