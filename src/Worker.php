@@ -67,6 +67,7 @@ final class Worker
     private float $began    = 0;     // when it did, if anybody has to know
     private bool $ownLimit  = false; // it has called AppServer::timeout()
     private bool $begun     = false; // a part of its response is with the client already
+    private int $watched    = 0;     // files the pool knows to look at
     private bool $asksLimit = false; // the application has a maxWorkers() that has not answered yet
     private bool $signalled = false;
     private bool $ending    = false;
@@ -115,6 +116,7 @@ final class Worker
         // The application's error handler must not see the server's own warnings, some throw on them.
         set_error_handler(null);
         $this->purge();
+        if ($this->options['watch']) $this->reportFiles('boot');
         fwrite($this->reports, 'ready ' . getmypid() . "\n");
 
         while (!$this->ending || $this->connections) $this->tick();
@@ -246,14 +248,26 @@ final class Worker
 
             $head           = parse_head(substr($connection->in, 0, $end));
             $connection->in = substr($connection->in, $end + 4);
-            if ($head->length > $this->options['max-body']) throw new HttpError('body', 413);
+            $head->form     = Multipart::of($head, $this->options['max-body']);
+            $head->max      = $this->options[$head->form ? 'max-upload' : 'max-body'];
+            if ($head->length > $head->max) throw new HttpError('body', 413);
 
             $connection->head     = $head;
             $connection->deadline = microtime(true) + $this->options['read-timeout'];
         }
 
         if ($head->chunked) {
-            if (!read_chunks($connection->in, $head->body, $this->options['max-body'], $this->options['max-head'])) return $this->wantBody($connection);
+            if (!read_chunks($connection->in, $head, $this->options['max-head'])) return $this->wantBody($connection);
+        } elseif ($head->form) {
+            $rest = $head->length - $head->size;
+            if (strlen($connection->in) <= $rest) {
+                [$data, $connection->in] = [$connection->in, ''];
+            } else {
+                $data           = substr($connection->in, 0, $rest);
+                $connection->in = substr($connection->in, $rest);
+            }
+            if ($data !== '') take_body($head, $data);
+            if ($head->size < $head->length) return $this->wantBody($connection);
         } elseif ($head->length > 0) {
             if (strlen($connection->in) < $head->length) return $this->wantBody($connection);
             $head->body     = substr($connection->in, 0, $head->length);
@@ -287,6 +301,8 @@ final class Worker
 
         $this->requests++;
         $last = $this->options['max-requests'] > 0 && $this->requests >= $this->maxRequests;
+        $slow = $this->options['slow-log'];
+        if ($slow) [$start, $computed, $parts] = [microtime(true), self::computed(), false];
 
         restore_error_handler(); // back to the one the application has set
         try {
@@ -296,6 +312,7 @@ final class Worker
             $response = $this->app->handle($request, $keepAlive);
             if (!is_string($response)) {
                 if ($last) $keepAlive = false;
+                $parts = true;
                 $this->stream($connection, $response, $raw, $keepAlive);
                 $response = null;
             }
@@ -305,6 +322,10 @@ final class Worker
             if ($this->begun) $keepAlive = false; // the end is missing, and only a closed connection says so
         } finally {
             set_error_handler(null);
+        }
+        // One that has asked for more time, or answers in parts, is meant to take long.
+        if ($slow && !$parts && !$this->ownLimit && ($took = microtime(true) - $start) >= $slow) {
+            server_log(sprintf('Slow: %s took %.1f s, %.1f s of it computing', $this->what, $took, self::computed() - $computed));
         }
 
         if ($response !== null) {
@@ -323,7 +344,23 @@ final class Worker
         $this->began = 0;
         $this->clean = false;
         if (memory_get_usage(true) > $this->held + self::GROWN_BYTES) $this->purge();
+        if ($this->options['watch']) $this->reportFiles('file');
         if ($last) $this->end();
+    }
+
+    /** Seconds of CPU time so far. The rest of a request is waiting, for a database for example. */
+    private static function computed(): float
+    {
+        $usage = getrusage();
+        return $usage['ru_utime.tv_sec'] + $usage['ru_stime.tv_sec'] + ($usage['ru_utime.tv_usec'] + $usage['ru_stime.tv_usec']) / 1e6;
+    }
+
+    /** With "watch" the pool looks at the files that are in use here: a change to any other needs no reload. */
+    private function reportFiles(string $what): void
+    {
+        $files = get_included_files();
+        foreach (array_slice($files, $this->watched) as $file) @fwrite($this->reports, "$what $file\n");
+        $this->watched = count($files);
     }
 
     /** The pool watches the time: PHP does not get to it while it waits for a database. 0: no limit. */
@@ -500,6 +537,7 @@ final class Worker
         unset($this->connections[spl_object_id($connection->socket)]);
         if ($this->idle === $connection) $this->idle = null;
         $connection->close = true;
+        $connection->head  = null; // an upload that has not arrived whole: its files go
         socket_close($connection->socket);
     }
 
@@ -507,7 +545,9 @@ final class Worker
     {
         $now = microtime(true);
         foreach ($this->connections as $connection) {
-            if ($this->ending && $connection->out === '' && !$connection->drain && $now > $this->endsAt) $this->close($connection);
+            // A big upload gets as long as a running request does.
+            $endsAt = $this->endsAt + ($connection->head?->form ? $this->options['stop-timeout'] : 0);
+            if ($this->ending && $connection->out === '' && !$connection->drain && $now > $endsAt) $this->close($connection);
             elseif ($now <= $connection->deadline) continue;
             elseif ($connection->out === '' && !$connection->drain && ($connection->in !== '' || $connection->head)) $this->refuse($connection, 408);
             else $this->close($connection);

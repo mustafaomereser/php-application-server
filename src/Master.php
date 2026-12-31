@@ -17,6 +17,8 @@ final class Master
 
     /** @var array<int, object> pools that are starting, serving or finishing their last requests */
     private array $pools = [];
+    /** @var array<int, object> the processes that look after "programs", see src/Programs.php: the current one, and older ones that end */
+    private array $programs = [];
     private $listener;
     private bool $stop     = false;
     private bool $reload   = false;
@@ -52,10 +54,12 @@ final class Master
             else usleep(100_000);
 
             foreach ($this->pools as $id => $pool) $this->check($id, $pool);
+            $this->checkPrograms();
 
             if ($this->stop) {
                 foreach ($this->pools as $pool) $this->stopPool($pool, true);
-                if (!$this->pools) break;
+                foreach ($this->programs as $programs) $this->stopPrograms($programs, true);
+                if (!$this->pools && !$this->programs) break;
                 continue;
             }
             if ($this->reload) {
@@ -92,7 +96,8 @@ final class Master
         }
 
         $pools = array_map(fn($pool) => ['pid' => $pool->pid, 'state' => $pool->state, 'deadline' => $pool->deadline], array_values($this->pools));
-        $state = json_encode(['listen' => $this->options['listen'], 'pid-file' => $this->options['pid-file'], 'pools' => $pools]);
+        $programs = array_map(fn($programs) => ['process' => null] + (array) $programs, $this->programs);
+        $state = json_encode(['listen' => $this->options['listen'], 'pid-file' => $this->options['pid-file'], 'pools' => $pools, 'programs' => array_values($programs)]);
 
         // A signal that arrives before the new code has its handlers waits, instead of ending the process.
         pcntl_sigprocmask(SIG_BLOCK, self::SIGNALS);
@@ -138,6 +143,7 @@ final class Master
         }
         if ($state['pid-file'] !== '' && $state['pid-file'] !== $this->options['pid-file']) @unlink($state['pid-file']);
 
+        foreach ($state['programs'] ?? [] as $programs) $this->programs[] = (object) $programs;
         server_log('Reload: starting new workers');
         foreach ($state['pools'] as $pool) {
             $this->pools[] = $pool = (object) ($pool + ['process' => null, 'control' => null, 'status' => null]);
@@ -181,10 +187,9 @@ final class Master
      */
     private function startPool(): void
     {
-        $script  = $this->argv[0][0] === '/' ? $this->argv[0] : getcwd() . '/' . $this->argv[0];
         // opcache leaves out files younger than two seconds, and takes the start of the process for the time: what a deploy
         // has written right before the reload would never be cached, and compiled again by every request that includes it.
-        $command = [PHP_BINARY, '-d', 'opcache.file_update_protection=0', ...$this->configFlags(), ...$this->phpFlags(), $script, '--pool', ...array_slice($this->argv, 1)];
+        $command = [PHP_BINARY, '-d', 'opcache.file_update_protection=0', ...$this->configFlags(), ...$this->phpFlags(), $this->script(), '--pool', ...array_slice($this->argv, 1)];
 
         // stdin: closes when this process dies, or on exec(). 3: the listener. 4: the pool reports here.
         $process = proc_open($command, [0 => ['pipe', 'r'], 3 => $this->listener, 4 => ['pipe', 'w']], $pipes);
@@ -206,6 +211,37 @@ final class Master
         $this->startAt = microtime(true) + 1; // the earliest time for another one if this one dies
     }
 
+    /** When the workers are ready: a reload to broken code leaves the old ones alone. */
+    private function startPrograms(): void
+    {
+        if (!$this->options['programs']) return;
+        // The shell keeps our listener and pipes from them.
+        $command = ['/bin/sh', '-c', 'exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; exec "$@"', 'sh', PHP_BINARY, $this->script(), '--programs', ...array_slice($this->argv, 1)];
+        $process = proc_open($command, [['file', '/dev/null', 'r'], STDERR, STDERR], $pipes);
+        if ($process) $this->programs[] = (object) ['process' => $process, 'pid' => proc_get_status($process)['pid'], 'state' => 'running', 'deadline' => 0];
+    }
+
+    private function stopPrograms(object $programs, bool $final = false): void
+    {
+        if ($programs->state === 'stopping' || (!$final && $programs->state === 'retiring')) return;
+        $programs->state    = $final ? 'stopping' : 'retiring';
+        $programs->deadline = $final ? microtime(true) + $this->options['stop-timeout'] + 5 : 0;
+        posix_kill($programs->pid, $final ? SIGTERM : SIGUSR1);
+    }
+
+    private function checkPrograms(): void
+    {
+        foreach ($this->programs as $id => $programs) {
+            if ($programs->state === 'stopping' && microtime(true) > $programs->deadline) posix_kill($programs->pid, SIGKILL);
+            if (pcntl_waitpid($programs->pid, $status, WNOHANG) === 0) continue;
+            unset($this->programs[$id]);
+            if ($programs->state !== 'running') continue;
+            server_log('The process that looks after the programs died, starting it again');
+            sleep(1);
+            $this->startPrograms();
+        }
+    }
+
     /** "php" of server.json. Read again for every reload; the pool reads the rest of the file itself. */
     private function configFlags(): array
     {
@@ -219,6 +255,11 @@ final class Master
         $flags = [];
         foreach ($this->options['php'] as $name => $value) array_push($flags, '-d', "$name=$value");
         return $flags;
+    }
+
+    private function script(): string
+    {
+        return $this->argv[0][0] === '/' ? $this->argv[0] : getcwd() . '/' . $this->argv[0];
     }
 
     /** The -d and -c flags this process was started with; PHP does not expose them. */
@@ -252,6 +293,8 @@ final class Master
             $pool->state = 'serving';
             foreach ($this->pools as $other) if ($other !== $pool) $this->stopPool($other);
             server_log('Workers ready');
+            foreach ($this->programs as $programs) $this->stopPrograms($programs);
+            $this->startPrograms();
         }
 
         $late = microtime(true) > $pool->deadline;

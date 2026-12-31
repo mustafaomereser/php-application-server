@@ -19,7 +19,7 @@ function test(string $name, callable $run): void
 
 function check(bool $ok, string $what, mixed $got = null): void
 {
-    if (!$ok) throw new Exception($what . (func_num_args() > 2 ? ', got ' . substr(var_export($got, true), 0, 300) : ''));
+    if (!$ok) throw new Exception($what . (func_num_args() > 2 ? ', got ' . substr(var_export($got, true), 0, (int) (getenv("LONG") ?: 300)) : ''));
 }
 
 function same(mixed $expected, mixed $got, string $what): void
@@ -81,6 +81,15 @@ final class Server
         $arguments     = $this->config === null ? [$this->port, $workers, $maxRequests] : ["$this->dir/server.json"];
         $this->process = proc_open([PHP_BINARY, ...$php, $server, ...$arguments, ...$extra], [['file', '/dev/null', 'r'], $log, $log], $pipes, $this->config === null ? $this->dir : '/');
         $this->pid     = proc_get_status($this->process)['pid'];
+    }
+
+    /** After a kill, with the same configuration. */
+    public function again(): void
+    {
+        proc_close($this->process);
+        $this->start(0, 0, [], []);
+        until(fn() => ($socket = @stream_socket_client($this->address([]), $errno, $error, 1)) && fclose($socket));
+        array_push($this->started, ...$this->processes());
     }
 
     public function config(array $config): void
@@ -342,7 +351,8 @@ test('7 multipart keeps every byte of a file', function () {
         same(strlen($content), $json['files']['raw']['size'], 'size');
     }
     // The worker answers first and removes them after that.
-    $left = fn() => array_filter(glob(sys_get_temp_dir() . '/php_upload_*'), fn($file) => @filemtime($file) > time() - 5);
+    $pid  = $server->get('/info')->json['pid'];
+    $left = fn() => glob(sys_get_temp_dir() . "/php_upload_{$pid}_*");
     for ($i = 0; $i < 20 && $left(); $i++) usleep(50_000);
     same([], array_values($left()), 'temporary files left');
 });
@@ -358,6 +368,82 @@ test('7 multipart names and $_FILES have the shape PHP gives them', function () 
         'f'    => ['name' => ['a' => ['1.txt', '2.txt']], 'full_path' => ['a' => ['C:\\dir\\1.txt', '2.txt']], 'type' => ['a' => ['text/plain', '']], 'tmp_name' => ['a' => ['one', 'three']], 'error' => ['a' => [0, 0]], 'size' => ['a' => [3, 5]]],
         'none' => ['name' => '', 'full_path' => '', 'type' => '', 'tmp_name' => '', 'error' => UPLOAD_ERR_NO_FILE, 'size' => 0],
     ], $json['files'] ?? null, '$_FILES');
+});
+
+/** A form with one file of $mb megabytes, sent in pieces. $stop: leaves after so many. Returns the response. */
+function upload(Server $server, int $mb, string $target = '/upload', bool $chunked = false, ?int $stop = null, int $pause = 0): ?object
+{
+    $head   = "--XyZ\r\nContent-Disposition: form-data; name=\"who\"\r\n\r\nme\r\n--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"big.bin\"\r\n\r\n";
+    $tail   = "\r\n--XyZ--\r\n";
+    $socket = $server->connect();
+    fwrite($socket, "POST $target HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary=XyZ\r\n"
+        . ($chunked ? "Transfer-Encoding: chunked\r\n\r\n" : 'Content-Length: ' . (strlen($head) + ($mb << 20) + strlen($tail)) . "\r\n\r\n"));
+    $write = fn(string $data) => @fwrite($socket, $chunked ? dechex(strlen($data)) . "\r\n$data\r\n" : $data);
+    $write($head);
+    for ($i = 0; $i < $mb; $i++) {
+        if ($i === $stop) return null;
+        $write(str_repeat(chr(65 + $i % 26), 1 << 20));
+        if ($pause) usleep($pause);
+    }
+    $write($tail);
+    if ($chunked) fwrite($socket, "0\r\n\r\n");
+    return receive($socket, 10);
+}
+
+function upload_hash(int $mb): string
+{
+    $hash = hash_init('md5');
+    for ($i = 0; $i < $mb; $i++) hash_update($hash, str_repeat(chr(65 + $i % 26), 1 << 20));
+    return hash_final($hash);
+}
+
+test('7 a big upload goes to the disk and not into the memory', function () {
+    $server = new Server(1, extra: ['--max-body=1M', '--max-upload=64M'], php: ['-d', 'memory_limit=32M']);
+    foreach ([false, true] as $chunked) {
+        $json = upload($server, 60, chunked: $chunked)?->json;
+        same(['who' => 'me'], $json['post'] ?? null, 'the other field');
+        same([60 << 20, 0, upload_hash(60)], [$json['size'] ?? null, $json['error'] ?? null, $json['md5'] ?? null], 'the file');
+        check($json['peak'] < 8 << 20, 'memory', $json['peak']);
+    }
+    same(413, upload($server, 70, stop: 1) ?? $server->raw("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=XyZ\r\nContent-Length: 73400320\r\n\r\n")->status, 'more than max-upload');
+    $text = multipart([['name="long"', str_repeat('x', 2 << 20)]]);
+    same(413, $server->get('/upload', ['Content-Type: multipart/form-data; boundary=XyZ'], 'POST', $text)->status, 'text is held in memory: max-body');
+    same(413, $server->get('/echo', [], 'POST', str_repeat('x', 2 << 20))->status, 'and so is any other body');
+});
+
+test('7 an upload that ends half way leaves no file', function () {
+    $server = new Server(2, extra: ['--max-upload=64M', '--request-timeout=1', '--read-timeout=2'], php: ['-d', 'upload_tmp_dir=.']);
+    $files  = fn() => count(glob("$server->dir/php_upload_*"));
+    upload($server, 20, stop: 10);
+    usleep(300_000);
+    same(0, $files(), 'the client has left');
+
+    $socket = $server->connect();
+    fwrite($socket, "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=XyZ\r\nContent-Length: 90000\r\n\r\n--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\r\n" . str_repeat('x', 5000));
+    usleep(300_000);
+    same(1, $files(), 'while it arrives');
+    same(408, receive($socket, 5)->status, 'a client that stops sending');
+    same(0, $files(), 'after that');
+
+    same(0, upload($server, 2, '/upload?ms=6000')->status, 'a page that hangs');
+    usleep(300_000);
+    same(0, $files(), 'after the worker was killed');
+});
+
+test('7 files of a server that crashed are removed at the next start', function () {
+    $server = new Server(1, php: ['-d', 'upload_tmp_dir=.']);
+    foreach (['php_upload_99999999_old' => 7200, 'php_upload_99999999_new' => 10, 'php_upload_' . getmypid() . '_alive' => 7200, 'other' => 7200] as $name => $age) touch("$server->dir/$name", time() - $age);
+    posix_kill($server->pid, SIGHUP);
+    check(until(fn() => substr_count($server->log(), 'Workers ready') === 2), 'the reload');
+    same(['other', 'php_upload_' . getmypid() . '_alive', 'php_upload_99999999_new'], array_map('basename', [...glob("$server->dir/other"), ...glob("$server->dir/php_upload_*")]), 'what is left');
+});
+
+test('16 a reload waits for an upload', function () {
+    $server = new Server(1, extra: ['--max-upload=64M', '--stop-timeout=20']);
+    $wait   = parallel(1, fn() => upload($server, 14, pause: 500_000)?->json['size'] ?? null);
+    sleep(1);
+    posix_kill($server->pid, SIGHUP);
+    same([14 << 20], $wait(), 'the file');
 });
 
 test('8 the workers end when the parent is killed', function () {
@@ -674,6 +760,48 @@ test('a response in parts that gets on is not a page that hangs', function () {
     check(!str_contains(stream_get_contents($hangs), 'part 2'), 'the other one is ended');
 });
 
+test('slow requests are named in the log', function () {
+    $server = new Server(1, extra: ['--slow-log=0.3']);
+    foreach (['/sleep?ms=500', '/burn?ms=400', '/sleep?ms=10', '/slow?ms=400&limit=5', '/parts?ms=150'] as $target) $server->get($target);
+    preg_match_all('/Slow: (.*)/', $server->log(), $m);
+    same(2, count($m[1]), 'lines');
+    same('GET /sleep?ms=500 took 0.5 s, 0.0 s of it computing', $m[1][0], 'one that waits');
+    check((bool) preg_match('~^GET /burn\?ms=400 took 0\.\d s, 0\.[2-5] s of it computing$~', $m[1][1]), 'one that computes', $m[1][1]);
+});
+
+test('--watch: a changed file is in use a moment later', function () {
+    $server = new Server(2, extra: ['--watch']);
+    $new    = fn(string $version) => until(fn() => ($server->get('/info')->json['version'] ?? '') === $version, 4);
+    sleep(1);
+    same(1, substr_count($server->log(), 'Workers ready'), 'nothing has changed yet');
+    $server->version('two');
+    check($new('two'), 'a file that is read at the start', $server->log());
+
+    // A mistake: the old code goes on, and the corrected file is noticed.
+    file_put_contents("$server->dir/version.php", "<?php return 'broken;");
+    check(until(fn() => str_contains($server->log(), 'Reload failed')), 'the mistake is in the log', $server->log());
+    same('two', $server->get('/info')->json['version'] ?? null, 'meanwhile');
+    $server->version('three');
+    check($new('three'), 'after the correction', $server->log());
+
+    foreach (['four4', 'five5', 'six66', 'seven'] as $version) { // of one length, within a second
+        $server->version($version);
+        usleep(350_000);
+    }
+    check($new('seven'), 'the last of several quick changes', $server->log());
+
+    $count = fn() => substr_count($server->log(), 'Workers ready');
+    usleep(700_000);
+    file_put_contents("$server->dir/later.php", '<?php return 1;');
+    $before = $count();
+    check(until(fn() => $count() > $before), 'a new file', $server->log());
+    usleep(700_000);
+    $before = $count();
+    file_put_contents("$server->dir/notes.txt", 'x');
+    sleep(1);
+    same($before, $count(), 'a file that is not part of it');
+});
+
 test('--status tells what the workers do', function () {
     global $server;
     $script = $server;
@@ -924,10 +1052,86 @@ test('server.json: a reload reads it again, a broken one changes nothing', funct
     check(str_contains($server->log(), 'is not valid JSON'), 'the reason is in the log');
 });
 
+/** Waits until $ready() is true, and returns whether it was. */
+function until(callable $ready, float $seconds = 5): bool
+{
+    for ($end = microtime(true) + $seconds; microtime(true) < $end; usleep(50_000)) if ($ready()) return true;
+    return $ready();
+}
+
+/** A program for the tests: writes when it starts and ends into $file, and needs $seconds to end. */
+function program(string $file, float $seconds = 0): array
+{
+    $code = 'pcntl_async_signals(true); pcntl_signal(SIGTERM, function () { usleep((int) ($_SERVER["argv"][2] * 1e6)); file_put_contents($_SERVER["argv"][1], "end " . getmypid() . "\n", FILE_APPEND); exit; });'
+        . 'file_put_contents($_SERVER["argv"][1], "start " . getmypid() . "\n", FILE_APPEND); echo "hello from ", $_SERVER["argv"][1], "\n"; while (true) sleep(1);';
+    return ['php', '-r', $code, '--', $file, (string) $seconds];
+}
+
+test('programs: kept running, replaced by a reload, ended with the server', function () {
+    $config = fn(array $programs) => ['workers' => 1, 'stop-timeout' => 5, 'pid-file' => 'pid', 'programs' => $programs];
+    $server = new Server(config: $config(['one' => program('one'), 'two' => ['command' => program('two'), 'processes' => 2], 'tick' => ['command' => 'echo tick >> ticks', 'every' => 1]]));
+    $lines  = fn(string $file, string $what) => preg_match_all("/^$what (\d+)/m", (string) @file_get_contents("$server->dir/$file"), $m) ? $m[1] : [];
+    check(until(fn() => count($lines('one', 'start')) === 1 && count($lines('two', 'start')) === 2), 'all have started');
+    check(str_contains($server->log(), 'hello from one'), 'the output is in the log');
+
+    [$first] = $lines('one', 'start');
+    same([], array_values(array_filter(scandir("/proc/$first/fd"), fn($fd) => str_contains((string) @readlink("/proc/$first/fd/$fd"), 'socket:'))), 'sockets of the server in the program');
+    posix_kill((int) $first, SIGKILL);
+    check(until(fn() => count($lines('one', 'start')) === 2), 'started again after a kill');
+    check(str_contains($server->log(), 'Program one ended (signal 9)'), 'the log says so', $server->log());
+
+    // Longer than stop-timeout: a reload waits, and never runs two at once.
+    $server->config($config(['one' => program('one', 0.5), 'two' => program('two')]));
+    posix_kill($server->pid, SIGHUP);
+    check(until(fn() => count($lines('one', 'start')) === 3 && count($lines('two', 'start')) === 3), 'new ones after the reload', $server->log());
+    same(['start', 'start', 'end', 'start'], array_map(fn($line) => explode(' ', $line)[0], file("$server->dir/one")), 'one after the other');
+    same(2, count($lines('two', 'end')), 'both of the second have ended');
+    check(count(file("$server->dir/ticks")) >= 1, 'every second', @file("$server->dir/ticks"));
+
+    // Broken code: the workers stay, and so do the programs.
+    touch("$server->dir/broken");
+    posix_kill($server->pid, SIGHUP);
+    sleep(1);
+    same(3, count($lines('one', 'start')), 'after a reload that failed');
+    unlink("$server->dir/broken");
+
+    posix_kill($server->pid, SIGTERM);
+    check(until(fn() => !$server->running(), 8), 'the server has ended');
+    same([2, 3], [count($lines('one', 'end')), count($lines('two', 'end'))], 'they could finish');
+});
+
+test('programs: none runs twice after the server was killed', function () {
+    $server = new Server(config: ['workers' => 1, 'stop-timeout' => 4, 'programs' => ['one' => program('one', 1.5)]]);
+    $file   = "$server->dir/one";
+    check(until(fn() => is_file($file)), 'started');
+    posix_kill($server->pid, SIGKILL);
+    $server->again();
+    check(until(fn() => count(file($file)) === 3, 8), 'started again', $server->log());
+    same(['start', 'end', 'start'], array_map(fn($line) => explode(' ', $line)[0], file($file)), 'one after the other');
+
+    // Even the process that looks after them is gone.
+    foreach ($server->processes() as $pid) if (str_contains((string) @file_get_contents("/proc/$pid/cmdline"), "\0--programs\0")) posix_kill($pid, SIGKILL);
+    check(until(fn() => count(file($file)) === 5, 8), 'once more', $server->log());
+    same(['start', 'end', 'start', 'end', 'start'], array_map(fn($line) => explode(' ', $line)[0], file($file)), 'still one after the other');
+    check(str_contains($server->log(), 'Program one still runs without a server'), 'the log says why', $server->log());
+});
+
+test('programs: one that fails is not started in a tight loop', function () {
+    $server = new Server(config: ['workers' => 1, 'stop-timeout' => 1, 'programs' => ['bad' => 'no-such-command --x', 'deaf' => ['php', '-r', 'pcntl_signal(SIGTERM, SIG_IGN); touch("deaf"); while (true) sleep(1);']]]);
+    sleep(3);
+    $count = substr_count($server->log(), 'Program bad ended (exit code 127)');
+    check($count >= 2 && $count <= 3, 'starts in three seconds', $count);
+    same(200, $server->get('/info')->status, 'the server');
+    posix_kill($server->pid, SIGTERM);
+    check(until(fn() => !$server->running(), 4), 'the server ends although one does not');
+    check(str_contains($server->log(), 'Program deaf does not end, killing it'), 'the log says so', $server->log());
+});
+
 test('server.json: mistakes are named', function () {
     global $server;
     $file = tempnam(sys_get_temp_dir(), 'server-test-') . '.json';
-    foreach (['{"worker": 2}' => 'unknown option "worker"', '{"workers": [2]}' => '"workers" wants', '{' => 'not valid JSON', '{"dir": "/no/such"}' => 'does not exist', '{"app": "no.php"}' => 'does not exist'] as $json => $expected) {
+    foreach (['{"worker": 2}' => 'unknown option "worker"', '{"workers": [2]}' => '"workers" wants', '{' => 'not valid JSON', '{"dir": "/no/such"}' => 'does not exist', '{"app": "no.php"}' => 'does not exist',
+        '{"programs": ["x"]}' => 'wants an object', '{"programs": {"a": ""}}' => '"a" wants a command', '{"programs": {"a": {"command": "x", "evry": 1}}}' => 'unknown option "evry"', '{"programs": {"a": {"command": "x", "processes": 0}}}' => '"processes" wants'] as $json => $expected) {
         file_put_contents($file, $json);
         exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($server) . " $file 2>&1", $output, $status);
         same(2, $status, "exit code for $json");

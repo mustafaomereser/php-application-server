@@ -23,11 +23,14 @@ const OPTIONS = [
     'app'             => ['', 'file with the App class, default App.php'],
     'pid-file'        => ['', 'write the process id here'],
     'max-head'        => ['16K', 'largest request line + headers, above it 431'],
-    'max-body'        => ['16M', 'largest request body, above it 413'],
+    'max-body'        => ['16M', 'largest request body, above it 413; it is held in memory'],
+    'max-upload'      => ['0', 'the same for forms with files, which go to the disk; 0 = max-body'],
     'read-timeout'    => ['30', 'seconds for the headers to arrive, and for a pause in the body'],
     'write-timeout'   => ['30', 'seconds a client may stop reading the response'],
     'keep-alive'      => ['5', 'seconds an idle connection is kept, 0 = close after each response'],
     'request-timeout' => ['0', 'seconds a request may take, then its worker is killed and replaced; 0 = no limit'],
+    'slow-log'        => ['0', 'log requests that take longer than this many seconds; 0 = none'],
+    'watch'           => ['0', 'for development: 1 = reload by itself when a file of the application changes'],
     'stop-timeout'    => ['30', 'seconds a running request gets to finish on stop and reload'],
     'trusted-proxies' => ['127.0.0.0/8,::1,unix', 'peers whose X-Real-IP / X-Forwarded-* are believed'],
 ];
@@ -44,7 +47,23 @@ function usage_error(string $message): never
     exit(2);
 }
 
-/** The names are those of the options, plus "php": settings for the workers, as with php -d. */
+/** One of "programs" as [command, processes, every]. A command without quotes, variables or the like needs no shell. */
+function read_program(string $name, mixed $program): array
+{
+    if (!is_array($program) || array_is_list($program)) $program = ['command' => $program];
+    if ($unknown = array_diff(array_keys($program), ['command', 'processes', 'every'])) throw new RuntimeException("\"programs\": \"$name\": unknown option \"" . reset($unknown) . '"');
+    $command = $program['command'] ?? null;
+    if (is_string($command) && trim($command) !== '') $command = preg_match('~^[\w./:=,@%+ -]+$~D', $command) && !preg_match('~^\S*=~', trim($command)) ? preg_split('/ +/', trim($command)) : ['/bin/sh', '-c', $command];
+    if (!is_array($command) || !$command || array_filter($command, fn($word) => !is_string($word)) || $command[0] === '') throw new RuntimeException("\"programs\": \"$name\" wants a command");
+    if ($command[0] === 'php') $command[0] = PHP_BINARY;
+    foreach (['processes' => 1, 'every' => 0] as $option => $default) {
+        $$option = $program[$option] ?? $default;
+        if (!is_int($$option) || $$option < $default) throw new RuntimeException("\"programs\": \"$name\": \"$option\" wants a number");
+    }
+    return ['command' => $command, 'processes' => $processes, 'every' => $every];
+}
+
+/** The names are those of the options, plus "php": settings for the workers, as with php -d, and "programs". */
 function read_config(string $file): array
 {
     $json = @file_get_contents($file);
@@ -53,7 +72,14 @@ function read_config(string $file): array
     if (!is_array($config)) throw new RuntimeException("$file is not valid JSON: " . json_last_error_msg());
 
     $php = $config['php'] ?? [];
-    unset($config['php']);
+    $programs = $config['programs'] ?? [];
+    unset($config['php'], $config['programs']);
+    if (!is_array($programs) || ($programs && array_is_list($programs))) throw new RuntimeException("$file: \"programs\" wants an object");
+    try {
+        foreach ($programs as $name => $program) $programs[$name] = read_program((string) $name, $program);
+    } catch (RuntimeException $e) {
+        throw new RuntimeException("$file: {$e->getMessage()}");
+    }
     if (!is_array($php)) throw new RuntimeException("$file: \"php\" wants an object");
     foreach ($php as $name => $value) {
         if (!is_scalar($value)) throw new RuntimeException("$file: \"php\": \"$name\" wants one value");
@@ -63,10 +89,12 @@ function read_config(string $file): array
     foreach ($config as $name => $value) {
         if (!isset(OPTIONS[$name])) throw new RuntimeException("$file: unknown option \"$name\"");
         if ($name === 'trusted-proxies' && is_array($value)) $value = implode(',', $value);
+        if ($name === 'watch' && is_bool($value)) $value = (int) $value;
+        if ($name === 'slow-log' && is_float($value)) $value = (string) $value;
         if (!is_string($value) && !is_int($value)) throw new RuntimeException("$file: \"$name\" wants a text or a number");
         $config[$name] = (string) $value;
     }
-    return $config + ['php' => $php];
+    return $config + ['php' => $php, 'programs' => $programs];
 }
 
 function absolute_path(string $path, string $dir): string
@@ -104,6 +132,7 @@ function read_options(array $args): array
         if (str_starts_with($arg, '--')) {
             [$name, $value] = explode('=', substr($arg, 2), 2) + [1 => ''];
             if (!isset(OPTIONS[$name])) usage_error("Unknown option --$name");
+            if ($name === 'watch' && $value === '') $value = '1';
         } else {
             $value = $arg;
             $name  = array_shift($positional) ?? usage_error("Unexpected argument $arg");
@@ -113,7 +142,7 @@ function read_options(array $args): array
 
     $here              = getcwd();
     $options['dir']    = $here;
-    $options['php']    = [];
+    $options['php']    = $options['programs'] = [];
     $options['config'] = $config === null ? null : absolute_path($config, $here);
     if ($config !== null) {
         try {
@@ -130,14 +159,17 @@ function read_options(array $args): array
     $options = absolute_paths($given, $here) + $options;
     if (!is_dir($options['dir'])) usage_error("The directory {$options['dir']} does not exist");
 
-    foreach (['max-head', 'max-body'] as $name) {
+    foreach (['max-head', 'max-body', 'max-upload'] as $name) {
         if (!preg_match('/^(\d+)([KMG]?)$/i', $options[$name], $m)) usage_error("--$name wants a size like 512K or 16M");
         $options[$name] = $m[1] * ['' => 1, 'K' => 1 << 10, 'M' => 1 << 20, 'G' => 1 << 30][strtoupper($m[2])];
     }
-    foreach (['port', 'workers', 'max-workers', 'max-requests', 'backlog', 'read-timeout', 'write-timeout', 'keep-alive', 'request-timeout', 'stop-timeout'] as $name) {
+    $options['max-upload'] = max($options['max-body'], $options['max-upload']);
+    foreach (['port', 'workers', 'max-workers', 'max-requests', 'backlog', 'read-timeout', 'write-timeout', 'keep-alive', 'request-timeout', 'stop-timeout', 'watch'] as $name) {
         if (!ctype_digit($options[$name])) usage_error("--$name wants a number");
         $options[$name] = (int) $options[$name];
     }
+    if (!preg_match('/^\d+(\.\d+)?$/D', $options['slow-log'])) usage_error('--slow-log wants a number');
+    $options['slow-log'] = (float) $options['slow-log'];
     if ($options['workers'] < 1) usage_error('--workers wants at least 1');
     if ($options['max-workers'] > 1000) usage_error('--max-workers wants at most 1000');
     $options['max-workers'] = max($options['workers'], $options['max-workers']);
@@ -171,6 +203,11 @@ if (($args[0] ?? '') === '--pool') {
     // In the worker, so a reload gets the new code. In the global scope, because the file may define global variables.
     require $options['app'];
     Worker::$self->run();
+} elseif (($args[0] ?? '') === '--programs') {
+    require __DIR__ . '/src/Programs.php';
+    $options = read_options(array_slice($args, 1));
+    chdir($options['dir']);
+    (new Programs($options))->run();
 } elseif (($args[0] ?? '') === '--status') {
     require __DIR__ . '/src/Status.php';
     $file = isset($args[1]) ? read_options(array_slice($args, 1))['pid-file'] : '';
@@ -182,7 +219,7 @@ if (($args[0] ?? '') === '--pool') {
     exit(Status::show($pid));
 } elseif (($args[0] ?? '') === '--try') {
     // Before a reload: whether this file, the others and server.json can be read.
-    foreach (['Http', 'AppServer', 'Worker', 'Pool'] as $class) require __DIR__ . "/src/$class.php";
+    foreach (['Http', 'AppServer', 'Worker', 'Pool', 'Programs'] as $class) require __DIR__ . "/src/$class.php";
     read_options(array_slice($args, 1));
 } else {
     (new Master(read_options($args), $argv))->run();

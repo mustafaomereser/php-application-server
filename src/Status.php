@@ -14,12 +14,14 @@ final class Status
             return 2;
         }
 
-        $children = $pools = [];
+        $children = $pools = $keepers = [];
         foreach (scandir('/proc') as $pid) {
             if (!ctype_digit($pid) || !$stat = self::stat((int) $pid)) continue;
             $children[$stat['parent']][] = (int) $pid;
             // The pool, and its workers, which are forks and have the same command line.
-            if (in_array('--pool', self::command((int) $pid), true)) $pools[(int) $pid] = $stat['parent'];
+            $command = self::command((int) $pid);
+            if (in_array('--pool', $command, true)) $pools[(int) $pid] = $stat['parent'];
+            elseif (in_array('--programs', $command, true)) $keepers[(int) $pid] = $stat['parent'];
         }
         $servers = [];
         foreach ($pools as $pid => $parent) if (!isset($pools[$parent]) && (!$only || $only === $parent)) $servers[$parent][] = $pid;
@@ -54,6 +56,9 @@ final class Status
                 $what = $doing === null ? '?' : ($doing['request'] ?: '-') . ($doing['limit'] === '' ? '' : " ({$doing['limit']})");
                 printf("%8d  %5d MB  %9s  %8s  %s\n", $pid, $size >> 20, $doing['requests'] ?? '', $time, $what . ($old ? '  [from before the reload]' : ''));
             }
+            $programs = array_merge(...array_map(fn($keeper) => $children[$keeper] ?? [], array_keys($keepers, $master, true)), ...[[]]);
+            if ($programs) printf("\n%8s  %8s  %9s  %8s  %s\n", 'process', 'memory', '', 'since', 'program');
+            foreach ($programs as $pid) printf("%8d  %5d MB  %9s  %8s  %s\n", $pid, self::memory($pid) >> 20, '', self::duration(self::stat($pid)['age'] ?? 0), trim(implode(' ', self::command($pid))));
             if ($hidden) echo "\n?: not known. Use the user of the server or root, and set request-timeout.\n";
             echo "\n";
         }

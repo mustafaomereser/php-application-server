@@ -54,6 +54,10 @@ class App
                     'method' => $req->method, 'get' => $_GET, 'post' => $_POST, 'files' => $files, 'cookie' => $_COOKIE,
                     'server' => $_SERVER, 'headers' => $req->headers, 'size' => strlen($req->body), 'md5' => md5($req->body),
                 ], JSON_THROW_ON_ERROR), $keepAlive);
+            case '/upload':
+                usleep((int) ($req->query['ms'] ?? 0) * 1000);
+                $file = $_FILES['f'] ?? ['size' => 0, 'error' => -1, 'tmp_name' => ''];
+                return $this->answer(json_encode(['post' => $_POST, 'size' => $file['size'], 'error' => $file['error'], 'md5' => $file['tmp_name'] === '' ? '' : md5_file($file['tmp_name']), 'peak' => memory_get_peak_usage()]), $keepAlive);
             case '/big':
                 return $this->answer(str_repeat('0123456789abcdef', $req->query['kb'] * 64), $keepAlive);
             case '/state':

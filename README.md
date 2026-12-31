@@ -19,7 +19,9 @@ A small application server in plain PHP. Your application is constructed once pe
 - Workers are replaced after `maxRequests`, and when they die
 - Graceful stop, and reload to new code, options and server version without refusing a request
 - A worker with nothing to do gives the memory of its requests back to the system
-- A page that hangs is ended and named in the log, with `request-timeout`
+- A page that hangs is ended and named in the log, with `request-timeout`; a slow one is named with `slow-log`
+- Uploads go to the disk while they arrive, responses can be sent in parts: neither needs the memory of the whole file
+- Queue workers and scheduled commands run beside it, with `programs`
 - After each request the superglobals, session, response code, `header()` list and uploaded temporary files are cleaned up, and `App::reset()` is called for the rest
 
 ### Requirements
@@ -106,15 +108,18 @@ php server.php --help
 | `--app` | App.php | File with the `App` class. Default: in the working directory, else next to `server.php` |
 | `--pid-file` | | The id of the first process is written here, for the signals below |
 | `--max-head` | 16K | Largest request line and headers together, above it `431` |
-| `--max-body` | 16M | Largest request body, above it `413`. Bodies are held in memory |
+| `--max-body` | 16M | Largest request body, above it `413`. It is held in memory |
+| `--max-upload` | 0 | The same for `multipart/form-data`: files go to the disk, only the other fields count for `--max-body`. 0: as `--max-body` |
 | `--read-timeout` | 30 | Seconds for the headers to arrive, and for a pause in the body, then `408` |
 | `--write-timeout` | 30 | Seconds a client may stop reading the response |
 | `--keep-alive` | 5 | Seconds an idle connection is kept. 0: close after each response |
 | `--request-timeout` | 0 | Seconds a request may take. Then its worker is killed and replaced, the client gets no answer (nginx: `502`), and the log names the page. 0: no limit. See `AppServer::timeout()` below |
+| `--slow-log` | 0 | A request that takes longer than this many seconds (`0.5` too) is written to the log, with how much of it was computing: the rest was waiting, for a database for example. Those with `AppServer::timeout()` or a response in parts are left out. 0: none |
+| `--watch` | 0 | For development: a reload by itself when a file changes that the application has loaded, or a new one appears beside those it reads at the start |
 | `--stop-timeout` | 30 | Seconds a running request gets to finish on stop and reload, then it is killed. A reload lets those with `AppServer::timeout()` go on |
 | `--trusted-proxies` | 127.0.0.0/8,::1,unix | Addresses, networks or `unix` whose proxy headers are believed |
 
-`upload_max_filesize` and `post_max_size` do not apply, `--max-body` does. `max_file_uploads` and `max_input_vars` do.
+`upload_max_filesize` and `post_max_size` do not apply, `--max-upload` does. The files wait in `upload_tmp_dir`, by default `/tmp`: where that is a RAM disk (`df /tmp` says `tmpfs`), set it to a directory on the disk under `php` in `server.json`. `$req->body` is empty for a form with files. `max_file_uploads` and `max_input_vars` do.
 
 **Behind a proxy:** for a trusted peer `REMOTE_ADDR` comes from `X-Real-IP` (else from the last entry of `X-Forwarded-For`), and `HTTPS` and `SERVER_PORT` from `X-Forwarded-Proto`. Without that header the request counts as plain `http`.
 
@@ -143,6 +148,21 @@ private function download(string $path): Generator
 - If the client leaves, the generator ends and its `finally` runs. With `ignore_user_abort(true)` it goes on to the end.
 - An exception after the first part cuts the response short and closes the connection, so the client can tell.
 - The worker is busy until the last part. An ordinary response takes the same way as before and costs nothing more.
+
+**Programs beside it:** a queue worker or a scheduled command needs no service or crontab of its own.
+```json
+"programs": {
+    "queue": "php worker.php",
+    "mails": { "command": "php worker.php mails", "processes": 2 },
+    "cleanup": { "command": "php cleanup.php", "every": 60 }
+}
+```
+- They start when the workers are ready, in `dir`, and what they print goes to the log. `php` is the PHP that runs the server.
+- One that ends is started again: at once, or after 1, 2, 4 ... 30 seconds if it ran for less than 5.
+- `every`: run it, and again at the next full 60 seconds (or whatever the number is). A run that is due while the last one still works is left out.
+- A reload tells them to end with `SIGTERM` and starts them with the new code as soon as they have, however long that takes. A stop gives them `stop-timeout`. A queue worker should finish its job on `SIGTERM`; PHP ends at once without a handler.
+- None runs twice, not during a reload and not after a crash of the server.
+- For a command with quotes, `&&` or `>` a shell is used; begin with `exec`, or `SIGTERM` reaches only the shell.
 
 **What is going on:** `php server.php --status` lists the servers of this machine with every worker: memory, requests so far, and the request it works on with its time, the longest first. Run it as the user of the server or as root; the requests are known when `request-timeout` is set.
 
@@ -241,7 +261,7 @@ server {
     ssl_certificate /etc/letsencrypt/live/yourdomain.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/yourdomain.com/privkey.pem;
 
-    client_max_body_size 16m;   # same as --max-body
+    client_max_body_size 16m;   # same as --max-upload
 
     location / {
         proxy_pass http://myapp_backend;
@@ -269,7 +289,7 @@ Leave `proxy_buffering` and `proxy_request_buffering` on, which is the default: 
 
 ### Tests and debugging
 ```bash
-php tests/run.php                   # all tests, about 90 seconds, Linux only
+php tests/run.php                   # all tests, about two minutes, Linux only
 php tests/run.php --filter=reload
 
 curl -i http://127.0.0.1:8080/
@@ -297,6 +317,8 @@ Düz PHP ile yazılmış küçük bir uygulama sunucusu. Uygulamanız her worker
 - Header ve gövde sınırları, bozuk isteğe `400`
 - Worker'lar `maxRequests` sonrasında ve öldüklerinde yenilenir
 - Düzgün durma ve istek reddetmeden yeni koda geçme
+- Yüklemeler gelirken diske yazılır, cevaplar parça parça gönderilebilir: ikisi de dosyanın tamamı kadar bellek istemez
+- `programs` ile kuyruk işçileri ve zamanlanmış komutlar sunucuyla birlikte çalışır
 - Her istekten sonra superglobal'ler, session, cevap kodu, `header()` listesi ve yüklenen geçici dosyalar temizlenir; kalanı için `App::reset()` çağrılır
 
 ### Gereksinimler
@@ -384,14 +406,17 @@ php server.php --help
 | `--pid-file` | | İlk sürecin numarası buraya yazılır, aşağıdaki sinyaller için |
 | `--max-head` | 16K | İstek satırı ve header'ların toplam sınırı, aşılırsa `431` |
 | `--max-body` | 16M | İstek gövdesi sınırı, aşılırsa `413`. Gövde bellekte tutulur |
+| `--max-upload` | 0 | Aynı sınır, `multipart/form-data` için: dosyalar diske gider, `--max-body` yalnız öteki alanlar için geçerlidir. 0: `--max-body` kadar |
 | `--read-timeout` | 30 | Header'ların gelmesi ve gövdedeki duraklama için saniye, sonra `408` |
 | `--write-timeout` | 30 | İstemcinin cevabı okumaya ara verebileceği saniye |
 | `--keep-alive` | 5 | Boştaki bağlantının tutulacağı saniye. 0: her cevaptan sonra kapat |
 | `--request-timeout` | 0 | Bir isteğin sürebileceği saniye. Aşılırsa worker'ı öldürülüp yenilenir, istemci cevap alamaz (nginx: `502`), sayfanın adı log'a yazılır. 0: sınır yok |
+| `--slow-log` | 0 | Bu kadar saniyeden (`0.5` de olur) uzun süren istek log'a yazılır, ne kadarının hesaplama olduğuyla birlikte: kalanı beklemedir, örneğin veritabanı. `AppServer::timeout()` kullananlar ve parça parça cevaplar yazılmaz. 0: kapalı |
+| `--watch` | 0 | Geliştirme için: uygulamanın yüklediği bir dosya değişince veya açılışta okunanların yanına yenisi eklenince kendisi yeniler |
 | `--stop-timeout` | 30 | Durma ve yenilemede çalışan isteğe tanınan saniye, sonra öldürülür. Yenileme, `AppServer::timeout()` kullananları bekler |
 | `--trusted-proxies` | 127.0.0.0/8,::1,unix | Proxy header'larına inanılacak adresler, ağlar veya `unix` |
 
-`upload_max_filesize` ve `post_max_size` geçerli değildir, yerine `--max-body` geçerlidir. `max_file_uploads` ve `max_input_vars` geçerlidir.
+`upload_max_filesize` ve `post_max_size` geçerli değildir, yerine `--max-upload` geçerlidir. Dosyalar `upload_tmp_dir` içinde bekler, varsayılanı `/tmp`: orası RAM diskiyse (`df /tmp` çıktısında `tmpfs`), `server.json` içinde `php` altında diskte bir klasör verin. Dosyalı formda `$req->body` boştur. `max_file_uploads` ve `max_input_vars` geçerlidir.
 
 **Proxy arkasında:** güvenilen bir uçtan gelen istekte `REMOTE_ADDR` değeri `X-Real-IP`'den (yoksa `X-Forwarded-For`'un son değerinden), `HTTPS` ve `SERVER_PORT` ise `X-Forwarded-Proto`'dan alınır. Bu header yoksa istek düz `http` sayılır.
 
@@ -413,6 +438,14 @@ AppServer::timeout('default');  // yine normal sınır, buradan itibaren sayıl�
 - İstemci ayrılırsa generator biter ve `finally` bloğu çalışır. `ignore_user_abort(true)` ile sonuna kadar sürer.
 - İlk parçadan sonraki exception cevabı yarıda keser ve bağlantıyı kapatır, istemci bunu anlar.
 - Worker son parçaya kadar meşguldür. Normal cevabın yolu değişmez, ek maliyeti yoktur.
+
+**Yanında çalışan programlar:** kuyruk işçisi veya zamanlanmış komut için ayrı servis ya da crontab gerekmez, `server.json` içine `programs` yazılır (örnek İngilizce bölümde).
+- Worker'lar hazır olunca `dir` içinde başlarlar, yazdıkları log'a gider. `php`, sunucuyu çalıştıran PHP'dir.
+- Biten yeniden başlatılır: hemen, 5 saniyeden kısa sürdüyse 1, 2, 4 ... 30 saniye sonra.
+- `every`: komutu çalıştırır, sonra her tam 60 saniyede (veya verilen sayıda) tekrarlar. Öncekisi sürerken sırası gelen çalıştırma atlanır.
+- Yenileme `SIGTERM` ile bitmelerini ister, ne kadar sürerse sürsün bitince yeni kodla başlatır. Durdurma `stop-timeout` kadar bekler. Kuyruk işçisi `SIGTERM` gelince elindeki işi bitirmelidir; bunu ele almayan PHP hemen kapanır.
+- Hiçbiri aynı anda iki kez çalışmaz: ne yenilemede ne de sunucu çöktükten sonra.
+- Tırnak, `&&` veya `>` içeren komut shell ile çalışır; başına `exec` yazın, yoksa `SIGTERM` yalnız shell'e ulaşır.
 
 **Ne oluyor:** `php server.php --status` bu makinedeki sunucuları ve her worker'ı listeler: bellek, o ana kadarki istek sayısı, üzerinde çalıştığı istek ve süresi, en uzunu üstte. Sunucunun kullanıcısıyla veya root olarak çalıştırın; istekler `request-timeout` verildiyse bilinir.
 
@@ -463,7 +496,7 @@ systemd birimi ve nginx ayarı İngilizce bölümdeki **Manual production setup*
 - nginx upstream'ine `keepalive` yazmayın, `proxy_set_header Connection close;` kullanın: bir worker aynı anda tek bağlantıya bakar, yeni bağlantı her zaman boş worker'a gider.
 - `proxy_buffering` ve `proxy_request_buffering` açık kalsın (varsayılan): yavaş istemciyi worker değil nginx bekler.
 - `X-Real-IP`, `X-Forwarded-For` ve `X-Forwarded-Proto` header'larını gönderin.
-- `client_max_body_size`, `--max-body` ile aynı olsun.
+- `client_max_body_size`, `--max-upload` ile aynı olsun.
 - Her istek yeni bağlantı açtığı için unix soketi TCP'den hızlıdır.
 - Bir sayfa PHP-FPM'dekinden farklı davranırsa önce iki `jit` ayarını kaldırıp deneyin.
 
@@ -480,7 +513,7 @@ systemd birimi ve nginx ayarı İngilizce bölümdeki **Manual production setup*
 
 ### Test ve hata ayıklama
 ```bash
-php tests/run.php                   # bütün testler, yaklaşık 90 saniye, yalnız Linux
+php tests/run.php                   # bütün testler, yaklaşık iki dakika, yalnız Linux
 php tests/run.php --filter=reload
 
 curl -i http://127.0.0.1:8080/

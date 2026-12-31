@@ -47,7 +47,7 @@ server {
     ssl_session_cache shared:${app}_ssl:10m;
     ssl_session_timeout 1d;
 
-    # Same as --max-body of the server.
+    # Same as --max-upload of the server.
     client_max_body_size 16m;
 
     location / {

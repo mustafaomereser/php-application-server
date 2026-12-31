@@ -9,6 +9,7 @@ final class Pool
     /** How often to look whether connections wait for a worker, and how long none may before one is let go. */
     private const LOOK_US      = 50_000;
     private const CALM_SECONDS = 10;
+    private const WATCH_US     = 200_000;
     /** Parts of the memory that stay free: none are started below the first, and some let go below the second. */
     private const KEEP_FREE = 0.15;
     private const TOO_FULL  = 0.05;
@@ -34,6 +35,12 @@ final class Pool
     private bool $full      = false; // no memory for more, already logged
     private bool $final     = false; // told to end, not only to make room for new workers
     private float $timedAt  = 0;
+    /** @var array<string, string> with "watch": file => what it looked like, and directory => its files */
+    private array $files    = [];
+    private array $folders  = [];
+    private array $hashes   = [];
+    private float $watchAt  = 0;
+    private bool $changed   = false;
 
     public function __construct(private array $options)
     {
@@ -48,6 +55,7 @@ final class Pool
         $this->limit = min($options['max-workers'], $this->files());
         $this->elastic = $this->limit > $options['workers'];
         for ($i = 0; $i < $options['workers']; $i++) $this->addSlot();
+        $this->cleanOld();
     }
 
     /** Two files stay open here for every worker, and many systems allow 1024 unless one asks for more. Returns for how many workers they last. */
@@ -93,7 +101,7 @@ final class Pool
 
             $read = [...$stdin, $this->reportPair[0]];
             $none = null;
-            if (@stream_select($read, $none, $none, $this->elastic ? 0 : 1, $this->elastic ? self::LOOK_US : 0) && in_array(STDIN, $read, true)) {
+            if (@stream_select($read, $none, $none, $this->elastic || $this->options['watch'] ? 0 : 1, $this->elastic ? self::LOOK_US : self::WATCH_US) && in_array(STDIN, $read, true)) {
                 $stdin = []; // the master has died or is new, see Master::handOver(); its process id tells
                 usleep(20_000);
             }
@@ -103,6 +111,7 @@ final class Pool
             $this->reap();
             if ($this->elastic && $this->reported) $this->resize();
             $this->endLate();
+            if ($this->options['watch']) $this->watch($master);
         }
 
         // Killed, and perhaps started again already: free the address. Requests that run go on, but the workers would hold it until then.
@@ -205,7 +214,13 @@ final class Pool
     private function readReports(): void
     {
         while ($line = fgets($this->reportPair[0])) {
-            [$what, $pid] = explode(' ', trim($line));
+            [$what, $pid] = explode(' ', trim($line), 2);
+            if ($what === 'file' || $what === 'boot') {
+                $this->files[$pid] ??= self::look($pid);
+                // Read at the start, so a new one beside it may belong to it: a route, a provider.
+                if ($what === 'boot' && !str_contains($pid, '/vendor/')) $this->folders[dirname($pid)] ??= self::list(dirname($pid));
+                continue;
+            }
             if ($what === 'limit') {
                 $this->limit = max($this->options['workers'], min($this->limit, (int) $pid));
                 continue;
@@ -231,9 +246,74 @@ final class Pool
         @fwrite($this->master, "$state\n");
     }
 
+    /** Asks for a reload when a file has changed, once nothing changes any more: an editor or git writes several. */
+    private function watch(int $master): void
+    {
+        $start = microtime(true);
+        if ($start < $this->watchAt || !$this->reported) return;
+        clearstatcache();
+        if ($this->options['config'] !== null) $this->files[$this->options['config']] ??= self::look($this->options['config']);
+        $changed = null;
+        foreach ($this->files as $path => $before) {
+            $now = self::look($path);
+            if ($now === '') continue; // about to be replaced, or not needed any more
+            if ($now === $before) {
+                // The time counts in seconds: a second change within one shows in the content only.
+                if ((int) $now < time() - 2) continue;
+                $hash = md5_file($path);
+                if ($hash === ($this->hashes[$path] ??= $hash)) continue;
+            }
+            $this->hashes[$path] = md5_file($path);
+            $this->files[$path] = $now;
+            $changed            = $path;
+        }
+        foreach ($this->folders as $path => $before) {
+            $now = self::list($path);
+            if ($now === $before) continue;
+            $this->folders[$path] = $now;
+            $changed              = "$path/";
+        }
+        if ($changed !== null) {
+            server_log("Changed: $changed");
+            $this->changed = true;
+        } elseif ($this->changed) {
+            $this->changed = false;
+            posix_kill($master, SIGHUP);
+        }
+        $now           = microtime(true);
+        $this->watchAt = $now + max(self::WATCH_US / 1e6, ($now - $start) * 5); // a slow disk, /mnt/c in WSL
+    }
+
+    private static function look(string $path): string
+    {
+        $stat = @stat($path);
+        return $stat ? "$stat[mtime] $stat[size] $stat[ino]" : '';
+    }
+
+    private static function list(string $folder): string
+    {
+        return implode('/', glob("$folder/*.php") ?: []);
+    }
+
+    /** A worker that was killed or ran out of memory leaves its uploads behind, and they may be big. */
+    private function clean(int $pid, int $status): void
+    {
+        if (!pcntl_wifsignaled($status) && pcntl_wexitstatus($status) === 0) return;
+        foreach (glob(upload_dir() . "/php_upload_{$pid}_*") ?: [] as $path) @unlink($path);
+    }
+
+    /** The same after a crash that nobody was left to clean up. Only old files: another container may share the directory, with process ids of its own. */
+    private function cleanOld(): void
+    {
+        foreach (glob(upload_dir() . '/php_upload_*_*') ?: [] as $path) {
+            if (preg_match('/php_upload_(\d+)_/', $path, $m) && !file_exists("/proc/$m[1]") && @filemtime($path) < time() - 3600 && @fileowner($path) === posix_geteuid()) @unlink($path);
+        }
+    }
+
     private function reap(): void
     {
         while (($pid = pcntl_waitpid(-1, $status, WNOHANG)) > 0) {
+            $this->clean($pid, $status);
             if (isset($this->leaving[$pid])) {
                 unset($this->leaving[$pid]);
                 continue;
@@ -380,6 +460,7 @@ final class Pool
         $told     = $this->final;
         while (($pid = pcntl_waitpid(-1, $status, WNOHANG)) !== -1) {
             if ($pid > 0) {
+                $this->clean($pid, $status);
                 // Gone: neither late nor to be killed, the number may belong to somebody else soon.
                 unset($this->leaving[$pid]);
                 foreach ($this->slots as $slot) if ($slot->pid === $pid) $slot->pid = 0;
